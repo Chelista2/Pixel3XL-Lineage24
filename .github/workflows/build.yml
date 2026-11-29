@@ -40,7 +40,7 @@ jobs:
           export CCACHE_EXEC=/usr/bin/ccache
           export ROOMSERVICE_BRANCHES="lineage-23.0"
 
-          BUILD_DIR="$HOME/android/lineage"
+          export BUILD_DIR="$HOME/android/lineage"
           FAIL_MARKER="$BUILD_DIR/.last_build_failed"
 
           mkdir -p "$BUILD_DIR"
