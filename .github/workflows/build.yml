@@ -70,7 +70,12 @@ jobs:
 
           # Legacy-Defaults entfernen, die es unter LineageOS 24.0 nicht mehr gibt
           sed -i '/powerstats_pixel_defaults/d' "$BUILD_DIR/device/google/gs-common/powerstats/Android.bp"
-          sed -i '/libwifi_hal_vendor_impl_defaults/d' "$BUILD_DIR/frameworks/opt/net/wifi/libwifi_hal/Android.bp"
+          python3 -c '
+p = "'"$BUILD_DIR"'/frameworks/opt/net/wifi/libwifi_hal/Android.bp"
+s = open(p).read()
+s = s.replace("        \"libwifi_hal_vendor_impl_defaults\",\n", "", 1)
+open(p, "w").write(s)
+'
 
           source build/envsetup.sh
           lunch lineage_crosshatch trunk_staging userdebug
