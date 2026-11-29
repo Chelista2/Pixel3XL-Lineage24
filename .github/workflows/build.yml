@@ -39,8 +39,8 @@ jobs:
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
           export ROOMSERVICE_BRANCHES="lineage-23.0"
-
           export BUILD_DIR="$HOME/android/lineage"
+
           FAIL_MARKER="$BUILD_DIR/.last_build_failed"
 
           mkdir -p "$BUILD_DIR"
@@ -68,28 +68,44 @@ jobs:
 
           repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
 
-          # Legacy-Defaults entfernen, die es unter LineageOS 24.0 nicht mehr gibt
-          sed -i '/powerstats_pixel_defaults/d' "$BUILD_DIR/device/google/gs-common/powerstats/Android.bp"
-
+          # Legacy-Abhängigkeiten/Defaults für LineageOS 24.0 entfernen und prüfen
           python3 - << 'EOF'
           import os
 
-          path = os.path.join(
-              os.environ["BUILD_DIR"],
-              "frameworks/opt/net/wifi/libwifi_hal/Android.bp",
-          )
-          with open(path, "r", encoding="utf-8") as f:
-              content = f.read()
+          base = os.environ["BUILD_DIR"]
+          patches = [
+              (
+                  os.path.join(base, "device/google/gs-common/powerstats/Android.bp"),
+                  '        "android.hardware.power.stats-impl.pixel",\n',
+              ),
+              (
+                  os.path.join(base, "frameworks/opt/net/wifi/libwifi_hal/Android.bp"),
+                  '        "libwifi_hal_vendor_impl_defaults",\n',
+              ),
+          ]
 
-          target = '        "libwifi_hal_vendor_impl_defaults",\n'
-          content = content.replace(target, "", 1)
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(content)
+          for path, target in patches:
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+              if target not in content:
+                  print(f"WARNUNG: Zielzeile nicht gefunden in {path}")
+                  continue
+              content = content.replace(target, "", 1)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content)
+              print(f"OK: Gepatcht -> {path}")
           EOF
+
+          echo "=== Aktive Repo-Diffs nach Patches ==="
+          git -C "$BUILD_DIR/device/google/gs-common" diff powerstats/Android.bp || true
+          git -C "$BUILD_DIR/frameworks/opt/net/wifi/libwifi_hal" diff Android.bp || true
 
           source build/envsetup.sh
           lunch lineage_crosshatch trunk_staging userdebug
+
+          echo "=== Soong / Blueprint Vorab-Check (m nothing) ==="
+          m nothing
+
           mka bacon
 
           # Build erfolgreich -> Marker entfernen
