@@ -82,6 +82,10 @@ jobs:
                   os.path.join(base, "frameworks/opt/net/wifi/libwifi_hal/Android.bp"),
                   '        "libwifi_hal_vendor_impl_defaults",\n',
               ),
+              (
+                  os.path.join(base, "external/libjxl/Android.bp"),
+                  "    vendor_available: true,\n",
+              ),
           ]
 
           for path, target in patches:
@@ -99,6 +103,7 @@ jobs:
           echo "=== Aktive Repo-Diffs nach Patches ==="
           git -C "$BUILD_DIR/device/google/gs-common" diff powerstats/Android.bp || true
           git -C "$BUILD_DIR/frameworks/opt/net/wifi/libwifi_hal" diff Android.bp || true
+          git -C "$BUILD_DIR/external/libjxl" diff Android.bp || true
 
           source build/envsetup.sh
           lunch lineage_crosshatch trunk_staging userdebug
