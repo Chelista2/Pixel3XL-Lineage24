@@ -381,6 +381,44 @@ jobs:
                       print(f"HINWEIS: {ns} schon in {os.path.relpath(target_mk, base)}")
           else:
               print("WARNUNG: keine .mk mit PRODUCT_SOONG_NAMESPACES + sdm845 in device/google/crosshatch gefunden")
+
+          # --- soong_config_set -> soong_config_set_bool, wo Android-17-Android.bp bool-selects nutzt ---
+          import subprocess
+          MK_DIRS = ["device/google/crosshatch", "device/google/gs-common", "vendor/google/crosshatch"]
+          set_re = re.compile(r'\$\(call soong_config_set,\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*,\s*([^)\s]*)\s*\)')
+          calls = []   # (mkpath, ns, var, value)
+          for d in MK_DIRS:
+              for root, _, fns in os.walk(os.path.join(base, d)):
+                  for fn in fns:
+                      if fn.endswith(".mk"):
+                          p = os.path.join(root, fn)
+                          for m in set_re.finditer(open(p, encoding="utf-8", errors="ignore").read()):
+                              calls.append((p, m.group(1), m.group(2), m.group(3)))
+          if calls:
+              alt = "|".join(sorted({re.escape(v) for _, _, v, _ in calls}))
+              grep = subprocess.run(
+                  ["grep", "-rlE", "--include=Android.bp", r'soong_config_variable\("[A-Za-z0-9_]+",\s*"(' + alt + r')"\)',
+                   "hardware", "device", "vendor", "external", "frameworks", "system", "packages", "bootable"],
+                  cwd=base, capture_output=True, text=True).stdout.split()
+              bool_vars = set()
+              for bp in grep:
+                  src = open(os.path.join(base, bp), encoding="utf-8", errors="ignore").read()
+                  for m in re.finditer(r'select\(\s*soong_config_variable\("([A-Za-z0-9_]+)",\s*"([A-Za-z0-9_]+)"\)\s*,\s*\{(.{0,300}?)\}', src, re.S):
+                      if re.search(r'^\s*(true|false)\s*:', m.group(3), re.M):
+                          bool_vars.add((m.group(1), m.group(2)))
+              for p, ns, var, val in calls:
+                  if (ns, var) not in bool_vars:
+                      continue
+                  if val not in ("true", "false"):
+                      print(f"WARNUNG: {ns}.{var}={val!r} ist kein true/false – nicht umgestellt ({os.path.relpath(p, base)})")
+                      continue
+                  t = open(p, encoding="utf-8").read()
+                  old = re.compile(r'\$\(call soong_config_set,\s*' + ns + r'\s*,\s*' + var + r'\s*,')
+                  t2 = old.sub(f'$(call soong_config_set_bool,{ns},{var},', t)
+                  if t2 != t:
+                      open(p, "w", encoding="utf-8").write(t2)
+                      print(f"OK: {ns}.{var} -> soong_config_set_bool in {os.path.relpath(p, base)}")
+              print("bool-Variablen laut Android.bp:", sorted(bool_vars) or "keine")
           EOF
 
           # --- In 24.0 entfernte AIDL-Interfaces aus lineage-23.0 wiederherstellen ---
