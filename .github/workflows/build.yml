@@ -36,11 +36,48 @@ jobs:
           df -h "$HOME"
           free -h
 
+      - name: Speicher vorbereiten (zram + Swapfile)
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        run: |
+          echo "=== vorher ==="; free -h; swapon --show || true
+          if ! sudo -n true 2>/dev/null; then
+            echo "::warning::Runner-User hat kein passwortloses sudo – zram/Swap kann nicht automatisch eingerichtet werden."
+            exit 0
+          fi
+          # 1) zram: komprimierter Swap im RAM (schnell, ideal für Soong)
+          if ! swapon --show=NAME --noheadings | grep -q zram; then
+            sudo modprobe zram || true
+            DEV=$(sudo zramctl --find --size 10G --algorithm zstd 2>/dev/null || sudo zramctl --find --size 10G)
+            if [ -n "$DEV" ]; then
+              sudo mkswap "$DEV" >/dev/null && sudo swapon -p 100 "$DEV" && echo "OK: zram $DEV (10G) aktiv"
+            fi
+          else
+            echo "HINWEIS: zram schon aktiv"
+          fi
+          # 2) großes Swapfile auf Platte als Reserve (nur wenn genug Platz frei)
+          SWAPF=/swapfile-build
+          if ! swapon --show=NAME --noheadings | grep -q "$SWAPF"; then
+            AVAIL_GB=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+            if [ "${AVAIL_GB:-0}" -ge 60 ]; then
+              [ -f "$SWAPF" ] || { sudo fallocate -l 32G "$SWAPF" && sudo chmod 600 "$SWAPF" && sudo mkswap "$SWAPF" >/dev/null; }
+              sudo swapon -p 10 "$SWAPF" && echo "OK: $SWAPF (32G) aktiv"
+            else
+              echo "::warning::Nur ${AVAIL_GB}G frei auf / – kein zusätzliches Swapfile angelegt."
+            fi
+          else
+            echo "HINWEIS: $SWAPF schon aktiv"
+          fi
+          echo "=== nachher ==="; free -h; swapon --show
+          lsblk -d -o NAME,ROTA,SIZE,MODEL || true
+
       - name: Sync & Build LineageOS 24.0 for crosshatch
         if: ${{ !inputs.dry_run }}
         shell: bash
         run: |
           set -e
+          # Bei Speichermangel soll Linux den Build-Prozess opfern, NICHT den Runner (geht ohne root)
+          echo 1000 > /proc/self/oom_score_adj 2>/dev/null && echo "OOM-Schutz: Build-Prozesse haben oom_score_adj=1000" || true
           export PATH="$HOME/bin:$PATH"
           export USE_CCACHE=1
           export CCACHE_EXEC=/usr/bin/ccache
@@ -419,16 +456,57 @@ jobs:
           git -C "$BUILD_DIR/external/dng_sdk" diff Android.bp || true
           echo "::endgroup::"
 
+          # --- Fortschritts-Anzeige: jede Minute Zeit / % / Restzeit / RAM ---
+          PROG="$BUILD_DIR/.progress.log"
+          LAST_ANA_F="$BUILD_DIR/.last_analysis_seconds"
+          heartbeat() {
+            local t0 last_ana ph_total="" ph_t0 el line done_ total pct eta mem info
+            t0=$(date +%s); ph_t0=$t0
+            last_ana=$(cat "$LAST_ANA_F" 2>/dev/null || true)
+            while sleep 60; do
+              el=$(( ($(date +%s) - t0) / 60 ))
+              mem=$(free -m | awk '/^Mem:/{m=sprintf("RAM %.1f/%.1f GB",$3/1024,$2/1024)} /^Swap:/{s=sprintf("Swap %.1f/%.1f GB",$3/1024,$2/1024)} END{print m" | "s}')
+              line=$(grep -aoE '\[ *[0-9]+% [0-9]+/[0-9]+\][^[]*' "$PROG" 2>/dev/null | tail -1)
+              info="Vorbereitung"
+              if echo "$line" | grep -q "analyzing Android.bp"; then
+                info="Soong-Analyse (keine %-Angabe möglich)"
+                [ -n "$last_ana" ] && info="$info – letzter Lauf: $(( last_ana / 60 )) min"
+              elif [ -n "$line" ]; then
+                done_=$(echo "$line" | sed -E 's/^\[ *[0-9]+% ([0-9]+)\/([0-9]+)\].*/\1/')
+                total=$(echo "$line" | sed -E 's/^\[ *[0-9]+% ([0-9]+)\/([0-9]+)\].*/\2/')
+                pct=$(echo "$line" | sed -E 's/^\[ *([0-9]+)%.*/\1/')
+                if [ "$total" != "$ph_total" ]; then ph_total=$total; ph_t0=$(date +%s); fi
+                eta="?"
+                if [ "${done_:-0}" -gt 50 ]; then
+                  eta="$(( ( ($(date +%s) - ph_t0) * (total - done_) / done_ ) / 60 )) min"
+                fi
+                info="${pct}% (${done_}/${total}) | Rest ca. ${eta}"
+              fi
+              echo "⏱ ${el} min | ${info} | ${mem}"
+            done
+          }
+          HB=""
+          trap '[ -n "$HB" ] && kill $HB 2>/dev/null' EXIT
+          run_logged() {
+            local rc=0
+            : > "$PROG"
+            heartbeat & HB=$!
+            "$@" 2>&1 | tee -a "$PROG" || rc=$?
+            kill $HB 2>/dev/null; wait $HB 2>/dev/null; HB=""
+            return $rc
+          }
+
           source build/envsetup.sh
           lunch lineage_crosshatch trunk_staging userdebug
 
           if [ "${{ inputs.alle_fehler }}" = "true" ]; then
             echo "=== DIAGNOSE-MODUS: alle fehlenden Abhängigkeiten sammeln ==="
             export ALLOW_MISSING_DEPENDENCIES=true
-            set +e
-            m nothing
-            RC=$?
-            set -e
+            T_ANA=$(date +%s)
+            RC=0
+            run_logged m nothing || RC=$?
+            [ -f out/soong/build.lineage_crosshatch.ninja ] && echo $(( $(date +%s) - T_ANA )) > "$LAST_ANA_F"
+            echo "Analyse-Dauer: $(( ($(date +%s) - T_ANA) / 60 )) min"
             LOGDIR="${{ github.workspace }}/logs"
             mkdir -p "$LOGDIR"
             NINJA="out/soong/build.lineage_crosshatch.ninja"
@@ -475,8 +553,11 @@ jobs:
             exit 0
           fi
 
-          m nothing
-          mka bacon
+          T_ANA=$(date +%s)
+          run_logged m nothing
+          echo $(( $(date +%s) - T_ANA )) > "$LAST_ANA_F"
+          echo "Analyse-Dauer: $(( ($(date +%s) - T_ANA) / 60 )) min"
+          run_logged mka bacon
 
           rm -f "$FAIL_MARKER"
           df -h "$HOME"
