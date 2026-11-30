@@ -303,7 +303,17 @@ jobs:
               open(path, "w", encoding="utf-8").write(src)
               print(f"OK: {ns} -> imports von {rel}")
 
-          add_ns_import("vendor/google/crosshatch/Android.bp", "hardware/qcom/sdm845/display")
+          # alle Namespaces unter hardware/qcom/sdm845/* (display, gps, ...) automatisch finden
+          SDM845_NS = []
+          _root = os.path.join(base, "hardware/qcom/sdm845")
+          if os.path.isdir(_root):
+              for sub in sorted(os.listdir(_root)):
+                  bp = os.path.join(_root, sub, "Android.bp")
+                  if os.path.exists(bp) and "soong_namespace" in open(bp, encoding="utf-8", errors="ignore").read():
+                      SDM845_NS.append(f"hardware/qcom/sdm845/{sub}")
+          print("sdm845-Namespaces:", SDM845_NS)
+          for ns in SDM845_NS:
+              add_ns_import("vendor/google/crosshatch/Android.bp", ns)
 
           # --- PRODUCT_SOONG_NAMESPACES um sdm845/display erweitern (idempotent) ---
           dev = os.path.join(base, "device/google/crosshatch")
@@ -319,13 +329,14 @@ jobs:
               if target_mk:
                   break
           if target_mk:
-              t = open(target_mk, encoding="utf-8").read()
-              line = "PRODUCT_SOONG_NAMESPACES += hardware/qcom/sdm845/display"
-              if line not in t:
-                  open(target_mk, "a", encoding="utf-8").write("\n# crosshatch-24 bringup\n" + line + "\n")
-                  print(f"OK: {line} -> {os.path.relpath(target_mk, base)}")
-              else:
-                  print(f"HINWEIS: Namespace schon in {os.path.relpath(target_mk, base)}")
+              for ns in SDM845_NS:
+                  t = open(target_mk, encoding="utf-8").read()
+                  line = f"PRODUCT_SOONG_NAMESPACES += {ns}"
+                  if line not in t:
+                      open(target_mk, "a", encoding="utf-8").write("\n# crosshatch-24 bringup\n" + line + "\n")
+                      print(f"OK: {line} -> {os.path.relpath(target_mk, base)}")
+                  else:
+                      print(f"HINWEIS: {ns} schon in {os.path.relpath(target_mk, base)}")
           else:
               print("WARNUNG: keine .mk mit PRODUCT_SOONG_NAMESPACES + sdm845 in device/google/crosshatch gefunden")
           EOF
