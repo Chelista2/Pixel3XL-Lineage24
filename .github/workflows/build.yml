@@ -17,6 +17,7 @@ on:
 jobs:
   build:
     runs-on: self-hosted
+    timeout-minutes: 1440
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,14 +47,12 @@ jobs:
           mkdir -p "$BUILD_DIR"
           cd "$BUILD_DIR"
 
-          # Bei fehlgeschlagenem Vorlauf oder force_clean nur out/ löschen (Repos bleiben erhalten)
           if [ -f "$FAIL_MARKER" ] || [ "${{ inputs.force_clean }}" = "true" ]; then
             echo "Lösche alten/fehlerhaften Build-Output (out/), Repos bleiben erhalten..."
             rm -rf "$BUILD_DIR/out"
             rm -f "$FAIL_MARKER"
           fi
 
-          # Marker setzen (wird erst nach erfolgreichem Build wieder entfernt)
           touch "$FAIL_MARKER"
 
           git config --global user.name "Chelista2"
@@ -68,51 +67,92 @@ jobs:
 
           repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
 
-          # Legacy-Abhängigkeiten/Defaults für LineageOS 24.0 entfernen und prüfen
+          echo "::group::Diagnose: Revisionen & lokale Änderungen"
+          repo info external/dng_sdk external/libjxl external/xmp_toolkit 2>/dev/null \
+            | grep -E "Project|Manifest revision|Current revision" || true
+          for p in external/dng_sdk external/libjxl device/google/gs-common frameworks/opt/net/wifi; do
+            echo "--- git status $p"; git -C "$p" status --short || true
+          done
+          echo "::endgroup::"
+
+          echo "::group::Diagnose: external/dng_sdk/Android.bp (Zeilen 150-240)"
+          sed -n '150,240p' external/dng_sdk/Android.bp || true
+          echo "::endgroup::"
+
+          echo "::group::Diagnose: Wer referenziert libdng_sdk?"
+          grep -rln --include=Android.bp --include=Android.mk -e '"libdng_sdk"' -e 'libdng_sdk' \
+            device hardware vendor frameworks packages external system 2>/dev/null || true
+          echo "::endgroup::"
+
           python3 - << 'EOF'
-          import os
+          import os, re
 
           base = os.environ["BUILD_DIR"]
-          patches = [
-              (
-                  os.path.join(base, "device/google/gs-common/powerstats/Android.bp"),
-                  '        "android.hardware.power.stats-impl.pixel",\n',
-              ),
-              (
-                  os.path.join(base, "frameworks/opt/net/wifi/libwifi_hal/Android.bp"),
-                  '        "libwifi_hal_vendor_impl_defaults",\n',
-              ),
-              (
-                  os.path.join(base, "external/libjxl/Android.bp"),
-                  "    vendor_available: true,\n",
-              ),
-          ]
 
-          for path, target in patches:
-              with open(path, "r", encoding="utf-8") as f:
-                  content = f.read()
-              if target not in content:
-                  print(f"WARNUNG: Zielzeile nicht gefunden in {path}")
-                  continue
-              content = content.replace(target, "", 1)
+          def drop_line_in_module(rel, module, line_re):
+              path = os.path.join(base, rel)
+              if not os.path.exists(path):
+                  print(f"WARNUNG: Datei fehlt: {rel}")
+                  return
+              src = open(path, encoding="utf-8").read()
+              i = src.find(f'name: "{module}"')
+              if i < 0:
+                  print(f"WARNUNG: Modul {module} nicht in {rel}")
+                  return
+              start = src.rfind("\n", 0, src.rfind("{", 0, i)) + 1
+              end = src.find("\n}\n", i)
+              end = len(src) if end < 0 else end + 3
+              block = src[start:end]
+              new = re.sub(line_re, "", block, count=1, flags=re.M)
+              if new == block:
+                  print(f"HINWEIS: nichts zu tun (schon gepatcht?): {module} in {rel}")
+                  return
               with open(path, "w", encoding="utf-8") as f:
-                  f.write(content)
-              print(f"OK: Gepatcht -> {path}")
+                  f.write(src[:start] + new + src[end:])
+              print(f"OK: {module} in {rel}")
+
+          VA = r"^\s*vendor_available: true,\n"
+          PS = "device/google/gs-common/powerstats/Android.bp"
+          PS_MOD = "android.hardware.power.stats-impl.gs-common"
+
+          drop_line_in_module(PS, PS_MOD, r'^\s*defaults: \["powerstats_pixel_defaults"\],\n')
+          drop_line_in_module(PS, PS_MOD, r'^\s*"android\.hardware\.power\.stats-impl\.pixel",\n')
+          drop_line_in_module("frameworks/opt/net/wifi/libwifi_hal/Android.bp", "libwifi_hal",
+                              r'^\s*"libwifi_hal_vendor_impl_defaults",\n')
+          drop_line_in_module("external/libjxl/Android.bp", "libjxl", VA)
+          drop_line_in_module("external/dng_sdk/Android.bp", "libdng_sdk", VA)
           EOF
 
-          echo "=== Aktive Repo-Diffs nach Patches ==="
+          echo "::group::Aktive Repo-Diffs nach Patches"
           git -C "$BUILD_DIR/device/google/gs-common" diff powerstats/Android.bp || true
-          git -C "$BUILD_DIR/frameworks/opt/net/wifi/libwifi_hal" diff Android.bp || true
+          git -C "$BUILD_DIR/frameworks/opt/net/wifi" diff libwifi_hal/Android.bp || true
           git -C "$BUILD_DIR/external/libjxl" diff Android.bp || true
+          git -C "$BUILD_DIR/external/dng_sdk" diff Android.bp || true
+          echo "::endgroup::"
 
           source build/envsetup.sh
           lunch lineage_crosshatch trunk_staging userdebug
 
-          echo "=== Soong / Blueprint Vorab-Check (m nothing) ==="
           m nothing
-
           mka bacon
 
-          # Build erfolgreich -> Marker entfernen
           rm -f "$FAIL_MARKER"
           df -h "$HOME"
+
+      - name: Fehler-Logs einsammeln
+        if: ${{ failure() && !inputs.dry_run }}
+        shell: bash
+        run: |
+          mkdir -p "${{ github.workspace }}/logs"
+          cp -f "$HOME/android/lineage/out/error.log" "${{ github.workspace }}/logs/" 2>/dev/null || true
+          tail -n 300 "$HOME/android/lineage/out/soong.log" > "${{ github.workspace }}/logs/soong_tail.log" 2>/dev/null || true
+          echo "===== out/error.log ====="
+          cat "${{ github.workspace }}/logs/error.log" 2>/dev/null | head -n 200 || echo "(kein error.log)"
+
+      - name: Logs hochladen
+        if: ${{ failure() && !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: logs/
+          if-no-files-found: ignore
