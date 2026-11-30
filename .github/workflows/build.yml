@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      alle_fehler:
+        description: 'Diagnose: ALLE fehlenden Abhängigkeiten auf einmal auflisten (kein echter Build)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   build:
@@ -341,6 +346,68 @@ jobs:
               print("WARNUNG: keine .mk mit PRODUCT_SOONG_NAMESPACES + sdm845 in device/google/crosshatch gefunden")
           EOF
 
+          # --- In 24.0 entfernte AIDL-Interfaces aus lineage-23.0 wiederherstellen ---
+          # Legt sie unter crosshatch-compat/<name>/ im Root-Namespace an (für Blobs sichtbar).
+          python3 - << 'EOF'
+          import os, re, subprocess, shutil
+          base = os.environ["BUILD_DIR"]
+          NEEDED = ["pixelpowerstats_provider_aidl_interface"]
+          SEARCH = {
+              "hardware/google/pixel": "https://github.com/LineageOS/android_hardware_google_pixel",
+              "hardware/google/interfaces": "https://github.com/LineageOS/android_hardware_google_interfaces",
+          }
+          def git(repo, *a):
+              return subprocess.run(["git", "-C", os.path.join(base, repo), *a], capture_output=True, text=True)
+          def extract_block(src, kind, name):
+              for m in re.finditer(kind + r"\s*\{", src):
+                  i, depth = m.end(), 1
+                  while depth and i < len(src):
+                      depth += {"{": 1, "}": -1}.get(src[i], 0); i += 1
+                  blk = src[m.start():i]
+                  if re.search(r'name\s*:\s*"' + re.escape(name) + '"', blk):
+                      return blk
+              return None
+          for name in NEEDED:
+              found = False
+              for repo, fallback in SEARCH.items():
+                  if not os.path.isdir(os.path.join(base, repo)) or found:
+                      continue
+                  remotes = git(repo, "remote").stdout.split()
+                  urls = [git(repo, "remote", "get-url", r).stdout.strip() for r in remotes] + [fallback]
+                  for url in urls:
+                      if url and git(repo, "fetch", "--depth=1", url, "lineage-23.0").returncode == 0:
+                          break
+                  else:
+                      print(f"WARNUNG: lineage-23.0 von {repo} nicht abrufbar"); continue
+                  hits = git(repo, "grep", "-l", f'"{name}"', "FETCH_HEAD", "--", "*.bp").stdout.split()
+                  for hit in hits:
+                      bp = hit.split(":", 1)[1]
+                      src = git(repo, "show", f"FETCH_HEAD:{bp}").stdout
+                      blk = extract_block(src, "aidl_interface", name)
+                      if not blk:
+                          continue
+                      d = os.path.dirname(bp)
+                      out = os.path.join(base, "crosshatch-compat", name)
+                      shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
+                      files = git(repo, "ls-tree", "-r", "--name-only", "FETCH_HEAD", "--", d or ".").stdout.split()
+                      n = 0
+                      for f in files:
+                          if f.endswith((".aidl", ".hash")):
+                              rel = os.path.relpath(f, d) if d else f
+                              dst = os.path.join(out, rel)
+                              os.makedirs(os.path.dirname(dst), exist_ok=True)
+                              open(dst, "w").write(git(repo, "show", f"FETCH_HEAD:{f}").stdout); n += 1
+                      if "versions" not in blk and "unstable" not in blk:
+                          blk = blk.replace("{", "{\n    unstable: true,", 1)
+                      open(os.path.join(out, "Android.bp"), "w").write("// aus " + repo + " (lineage-23.0) wiederhergestellt\n" + blk + "\n")
+                      print(f"OK: {name} aus {repo}/{bp} wiederhergestellt ({n} AIDL-Dateien) -> crosshatch-compat/{name}")
+                      print(blk)
+                      found = True
+                      break
+              if not found:
+                  print(f"WARNUNG: {name} in lineage-23.0 nicht gefunden")
+          EOF
+
           echo "::group::soong_namespace von vendor/google/crosshatch"
           awk '/soong_namespace/,/^}/' vendor/google/crosshatch/Android.bp || true
           echo "::endgroup::"
@@ -354,6 +421,59 @@ jobs:
 
           source build/envsetup.sh
           lunch lineage_crosshatch trunk_staging userdebug
+
+          if [ "${{ inputs.alle_fehler }}" = "true" ]; then
+            echo "=== DIAGNOSE-MODUS: alle fehlenden Abhängigkeiten sammeln ==="
+            export ALLOW_MISSING_DEPENDENCIES=true
+            set +e
+            m nothing
+            RC=$?
+            set -e
+            LOGDIR="${{ github.workspace }}/logs"
+            mkdir -p "$LOGDIR"
+            NINJA="out/soong/build.lineage_crosshatch.ninja"
+            python3 - "$NINJA" "$LOGDIR" << 'EOF'
+          import os, re, sys
+          from collections import defaultdict
+          ninja, logdir = sys.argv[1], sys.argv[2]
+          if not os.path.exists(ninja):
+              print("Keine Ninja-Datei erzeugt – Analyse ist an einem anderen Fehlertyp gescheitert (siehe oben).")
+              sys.exit(0)
+          by_dep = defaultdict(set)
+          raw = set()
+          mod_re = re.compile(r'module\s+\\?"?([A-Za-z0-9_.@+:/-]+)')
+          with open(ninja, errors="ignore") as fh:
+              for line in fh:
+                  idx = line.find("missing dependencies")
+                  if idx < 0:
+                      continue
+                  pre = line[max(0, idx - 400):idx]
+                  post = line[idx + len("missing dependencies"):]
+                  post = post.lstrip(": ")
+                  deps_txt = re.split(r'["\\$\n]', post, maxsplit=1)[0]
+                  mods = mod_re.findall(pre)
+                  mod = mods[-1] if mods else "?"
+                  for d in re.split(r"[,\s]+", deps_txt):
+                      d = d.strip()
+                      if d:
+                          by_dep[d].add(mod)
+                  raw.add((pre[-150:] + "missing dependencies: " + deps_txt).strip())
+          out = os.path.join(logdir, "fehlende_abhaengigkeiten.txt")
+          with open(out, "w") as f:
+              f.write(f"{len(by_dep)} fehlende Module, gebraucht von:\n\n")
+              for d in sorted(by_dep):
+                  f.write(f"{d}\n")
+                  for m in sorted(by_dep[d]):
+                      f.write(f"    <- {m}\n")
+              f.write("\n\n=== Rohzeilen ===\n")
+              for r in sorted(raw):
+                  f.write(r + "\n")
+          print(open(out).read().split("=== Rohzeilen ===")[0])
+          print(f"(vollständig in {out})")
+          EOF
+            echo "m nothing Exit-Code im Diagnose-Modus: $RC"
+            exit 0
+          fi
 
           m nothing
           mka bacon
@@ -372,7 +492,7 @@ jobs:
           cat "${{ github.workspace }}/logs/error.log" 2>/dev/null | head -n 200 || echo "(kein error.log)"
 
       - name: Logs hochladen
-        if: ${{ failure() && !inputs.dry_run }}
+        if: ${{ always() && !inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
