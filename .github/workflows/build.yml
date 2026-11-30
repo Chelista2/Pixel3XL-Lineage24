@@ -67,6 +67,75 @@ jobs:
 
           repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
 
+          # lineage.dependencies rekursiv auflösen (macht sonst roomservice/breakfast).
+          # Fehlende Repos -> .repo/local_manifests/crosshatch-deps.xml (Branch lineage-23.0)
+          echo "::group::lineage.dependencies von device/google/crosshatch"
+          cat device/google/crosshatch/lineage.dependencies 2>/dev/null || echo "(keine lineage.dependencies gefunden)"
+          echo "::endgroup::"
+
+          for round in 1 2 3 4; do
+            NEW_PATHS=$(python3 - << 'EOF'
+          import json, os, re, subprocess, sys
+          base = os.environ["BUILD_DIR"]
+          default_branch = os.environ.get("ROOMSERVICE_BRANCHES", "lineage-23.0").split()[0]
+          deps_file = os.path.join(base, ".repo/local_manifests/crosshatch-deps.xml")
+
+          ours = {}
+          if os.path.exists(deps_file):
+              for m in re.finditer(r'<project path="([^"]+)" name="([^"]+)" remote="([^"]+)" revision="([^"]+)"', open(deps_file).read()):
+                  ours[m.group(1)] = (m.group(2), m.group(3), m.group(4))
+
+          listed = subprocess.run(["repo", "list", "-p"], cwd=base, capture_output=True, text=True).stdout.split()
+          existing = set(listed) - set(ours)
+
+          queue, seen, added = ["device/google/crosshatch"], set(), []
+          while queue:
+              p = queue.pop()
+              if p in seen:
+                  continue
+              seen.add(p)
+              f = os.path.join(base, p, "lineage.dependencies")
+              if not os.path.exists(f):
+                  continue
+              for d in json.load(open(f)):
+                  tp = d["target_path"]
+                  queue.append(tp)
+                  if tp in existing or tp in ours:
+                      continue
+                  remote = d.get("remote", "github")
+                  name = d["repository"]
+                  if remote == "github" and "/" not in name:
+                      name = "LineageOS/" + name
+                  ours[tp] = (name, remote, d.get("branch", default_branch))
+                  added.append(tp)
+
+          if ours:
+              with open(deps_file, "w") as fh:
+                  fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<manifest>\n')
+                  for tp, (name, remote, rev) in sorted(ours.items()):
+                      fh.write(f'  <project path="{tp}" name="{name}" remote="{remote}" revision="{rev}" />\n')
+                  fh.write('</manifest>\n')
+          print(" ".join(added))
+          EOF
+            )
+            if [ -z "$NEW_PATHS" ]; then
+              echo "Abhängigkeiten vollständig (Runde $round)."
+              break
+            fi
+            echo "Runde $round – neue Repos: $NEW_PATHS"
+            repo sync -c -j8 --force-sync --no-clone-bundle --no-tags $NEW_PATHS
+          done
+
+          echo "::group::crosshatch-deps.xml"
+          cat .repo/local_manifests/crosshatch-deps.xml 2>/dev/null || echo "(keine zusätzlichen Repos nötig)"
+          echo "::endgroup::"
+
+          echo "::group::Diagnose: libdrmutils / libdisplaydebug / sdm845"
+          ls -d hardware/qcom/sdm845* hardware/qcom/sdm845/* 2>/dev/null || echo "(kein hardware/qcom/sdm845)"
+          grep -n -i sdm845 .repo/manifests/*.xml .repo/manifests/snippets/*.xml .repo/local_manifests/*.xml 2>/dev/null || true
+          grep -rln --include=Android.bp -e 'name: "libdrmutils"' -e 'name: "libdisplaydebug"' hardware 2>/dev/null || true
+          echo "::endgroup::"
+
           echo "::group::Diagnose: Revisionen & lokale Änderungen"
           repo info external/dng_sdk external/libjxl external/xmp_toolkit 2>/dev/null \
             | grep -E "Project|Manifest revision|Current revision" || true
