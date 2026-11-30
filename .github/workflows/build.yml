@@ -126,6 +126,79 @@ jobs:
             repo sync -c -j8 --force-sync --no-clone-bundle --no-tags $NEW_PATHS
           done
 
+          # Repos, die im lineage-23.0-Manifest für sdm845/crosshatch standen, in 24.0 aber fehlen,
+          # automatisch als .repo/local_manifests/crosshatch-legacy.xml nachziehen
+          git -C .repo/manifests fetch --depth=1 origin lineage-23.0
+          python3 - << 'EOF'
+          import os, re, subprocess
+          base = os.environ["BUILD_DIR"]
+          mdir = os.path.join(base, ".repo/manifests")
+          files = subprocess.run(["git", "-C", mdir, "ls-tree", "-r", "--name-only", "FETCH_HEAD"],
+                                 capture_output=True, text=True).stdout.split()
+          xml = ""
+          for f in files:
+              if f.endswith(".xml"):
+                  xml += subprocess.run(["git", "-C", mdir, "show", f"FETCH_HEAD:{f}"],
+                                        capture_output=True, text=True).stdout + "\n"
+
+          def attrs(tag):
+              return dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
+
+          m = re.search(r"<default\b[^>]*>", xml)
+          default = attrs(m.group(0)) if m else {}
+          remote_rev = {a.get("name"): a.get("revision") for a in
+                        (attrs(t) for t in re.findall(r"<remote\b[^>]*>", xml))}
+
+          existing = set(subprocess.run(["repo", "list", "-p"], cwd=base,
+                                        capture_output=True, text=True).stdout.split())
+          out_path = os.path.join(base, ".repo/local_manifests/crosshatch-legacy.xml")
+          ours = set()
+          if os.path.exists(out_path):
+              ours = set(re.findall(r'path="([^"]+)"', open(out_path).read()))
+          existing -= ours
+          current_manifest = ""
+          for root in (mdir, os.path.join(base, ".repo/local_manifests")):
+              for dp, _, fns in os.walk(root):
+                  if "/.git" in dp:
+                      continue
+                  for fn in fns:
+                      p = os.path.join(dp, fn)
+                      if fn.endswith(".xml") and p != out_path:
+                          current_manifest += open(p, errors="ignore").read()
+
+          lines = []
+          for tag in re.findall(r"<project\b[^>]*?/?>", xml):
+              a = attrs(tag)
+              path = a.get("path", a.get("name", ""))
+              if not re.search(r"sdm845|crosshatch|b1c1|blueline|msm-4\.9", path):
+                  continue
+              if path in existing:
+                  continue
+              if f'path="{path}"' in current_manifest:
+                  print(f"HINWEIS: {path} steht im 24.0-Manifest, wird aber nicht gesynct (Gruppe?) – übersprungen")
+                  continue
+              remote = a.get("remote", default.get("remote", "github"))
+              rev = a.get("revision") or remote_rev.get(remote) or default.get("revision", "lineage-23.0")
+              lines.append(f'  <project path="{path}" name="{a["name"]}" remote="{remote}" revision="{rev}" />')
+              print(f"Legacy-Repo aus lineage-23.0: {path} ({a['name']} @ {remote}/{rev})")
+
+          if lines:
+              with open(out_path, "w") as fh:
+                  fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<manifest>\n' + "\n".join(lines) + "\n</manifest>\n")
+              open(os.path.join(base, ".legacy_paths"), "w").write(" ".join(l.split('"')[1] for l in lines))
+          else:
+              print("Keine fehlenden sdm845/crosshatch-Repos im lineage-23.0-Manifest gefunden.")
+              if os.path.exists(os.path.join(base, ".legacy_paths")):
+                  os.remove(os.path.join(base, ".legacy_paths"))
+          EOF
+          if [ -s .legacy_paths ]; then
+            repo sync -c -j8 --force-sync --no-clone-bundle --no-tags $(cat .legacy_paths)
+          fi
+
+          echo "::group::crosshatch-legacy.xml"
+          cat .repo/local_manifests/crosshatch-legacy.xml 2>/dev/null || echo "(keine)"
+          echo "::endgroup::"
+
           echo "::group::crosshatch-deps.xml"
           cat .repo/local_manifests/crosshatch-deps.xml 2>/dev/null || echo "(keine zusätzlichen Repos nötig)"
           echo "::endgroup::"
@@ -186,8 +259,16 @@ jobs:
 
           drop_line_in_module(PS, PS_MOD, r'^\s*defaults: \["powerstats_pixel_defaults"\],\n')
           drop_line_in_module(PS, PS_MOD, r'^\s*"android\.hardware\.power\.stats-impl\.pixel",\n')
-          drop_line_in_module("frameworks/opt/net/wifi/libwifi_hal/Android.bp", "libwifi_hal",
-                              r'^\s*"libwifi_hal_vendor_impl_defaults",\n')
+          # Modulname unbekannt -> Zeile dateiweit entfernen (nur 1x)
+          _p = os.path.join(base, "frameworks/opt/net/wifi/libwifi_hal/Android.bp")
+          if os.path.exists(_p):
+              _s = open(_p, encoding="utf-8").read()
+              _n = re.sub(r'^\s*"libwifi_hal_vendor_impl_defaults",[^\n]*\n', "", _s, count=1, flags=re.M)
+              if _n != _s:
+                  open(_p, "w", encoding="utf-8").write(_n)
+                  print("OK: libwifi_hal_vendor_impl_defaults entfernt")
+              else:
+                  print("HINWEIS: nichts zu tun (schon gepatcht?): libwifi_hal")
           drop_line_in_module("external/libjxl/Android.bp", "libjxl", VA)
           drop_line_in_module("external/dng_sdk/Android.bp", "libdng_sdk", VA)
           EOF
