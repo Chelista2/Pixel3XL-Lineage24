@@ -172,6 +172,9 @@ jobs:
               path = a.get("path", a.get("name", ""))
               if not re.search(r"sdm845|crosshatch|b1c1|blueline|msm-4\.9", path):
                   continue
+              # Pixel 3 nutzt die AOSP-HALs unter hardware/qcom/sdm845, NICHT die CAF-HALs
+              if path.startswith("hardware/qcom-caf/"):
+                  continue
               if path in existing:
                   continue
               if f'path="{path}"' in current_manifest:
@@ -191,6 +194,11 @@ jobs:
               if os.path.exists(os.path.join(base, ".legacy_paths")):
                   os.remove(os.path.join(base, ".legacy_paths"))
           EOF
+          # CAF-sdm845-HALs aus früherem Lauf entfernen (kollidieren mit hardware/qcom/sdm845)
+          if [ -d hardware/qcom-caf/sdm845 ]; then
+            echo "Entferne hardware/qcom-caf/sdm845 (nicht für crosshatch)"
+            rm -rf hardware/qcom-caf/sdm845
+          fi
           if [ -s .legacy_paths ]; then
             repo sync -c -j8 --force-sync --no-clone-bundle --no-tags $(cat .legacy_paths)
           fi
