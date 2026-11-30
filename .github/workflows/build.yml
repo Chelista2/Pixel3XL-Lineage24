@@ -279,7 +279,60 @@ jobs:
                   print("HINWEIS: nichts zu tun (schon gepatcht?): libwifi_hal")
           drop_line_in_module("external/libjxl/Android.bp", "libjxl", VA)
           drop_line_in_module("external/dng_sdk/Android.bp", "libdng_sdk", VA)
+
+          # --- Soong-Namespace-Import ergänzen (idempotent) ---
+          def add_ns_import(rel, ns):
+              path = os.path.join(base, rel)
+              if not os.path.exists(path):
+                  print(f"WARNUNG: Datei fehlt: {rel}")
+                  return
+              src = open(path, encoding="utf-8").read()
+              m = re.search(r"soong_namespace\s*\{(.*?)\n\}", src, re.S)
+              if not m:
+                  print(f"WARNUNG: kein soong_namespace in {rel}")
+                  return
+              block = m.group(0)
+              if f'"{ns}"' in block:
+                  print(f"HINWEIS: {ns} schon importiert in {rel}")
+                  return
+              if re.search(r"imports\s*:\s*\[", block):
+                  new = re.sub(r"(imports\s*:\s*\[)", r'\1\n        "' + ns + '",', block, count=1)
+              else:
+                  new = block.replace("soong_namespace {", 'soong_namespace {\n    imports: ["' + ns + '"],', 1)
+              src = src.replace(block, new, 1)
+              open(path, "w", encoding="utf-8").write(src)
+              print(f"OK: {ns} -> imports von {rel}")
+
+          add_ns_import("vendor/google/crosshatch/Android.bp", "hardware/qcom/sdm845/display")
+
+          # --- PRODUCT_SOONG_NAMESPACES um sdm845/display erweitern (idempotent) ---
+          dev = os.path.join(base, "device/google/crosshatch")
+          target_mk = None
+          for root, _, fns in os.walk(dev):
+              for fn in fns:
+                  if fn.endswith(".mk"):
+                      p = os.path.join(root, fn)
+                      t = open(p, encoding="utf-8", errors="ignore").read()
+                      if "PRODUCT_SOONG_NAMESPACES" in t and "hardware/qcom/sdm845" in t:
+                          target_mk = p
+                          break
+              if target_mk:
+                  break
+          if target_mk:
+              t = open(target_mk, encoding="utf-8").read()
+              line = "PRODUCT_SOONG_NAMESPACES += hardware/qcom/sdm845/display"
+              if line not in t:
+                  open(target_mk, "a", encoding="utf-8").write("\n# crosshatch-24 bringup\n" + line + "\n")
+                  print(f"OK: {line} -> {os.path.relpath(target_mk, base)}")
+              else:
+                  print(f"HINWEIS: Namespace schon in {os.path.relpath(target_mk, base)}")
+          else:
+              print("WARNUNG: keine .mk mit PRODUCT_SOONG_NAMESPACES + sdm845 in device/google/crosshatch gefunden")
           EOF
+
+          echo "::group::soong_namespace von vendor/google/crosshatch"
+          awk '/soong_namespace/,/^}/' vendor/google/crosshatch/Android.bp || true
+          echo "::endgroup::"
 
           echo "::group::Aktive Repo-Diffs nach Patches"
           git -C "$BUILD_DIR/device/google/gs-common" diff powerstats/Android.bp || true
