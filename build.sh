@@ -39,6 +39,23 @@ repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
 
 # --- Git-LFS-Dateien (Firmware-Images im Vendor-Tree) wirklich herunterladen ---
 echo "::group::Git LFS (Vendor-Firmware)"
+# git-lfs ohne root nach ~/bin holen, falls nicht installiert
+if ! git lfs version >/dev/null 2>&1; then
+  echo "git-lfs fehlt – lade statisches Binary nach ~/bin ..."
+  mkdir -p "$HOME/bin"
+  LFS_TAG=$(curl -fsSL https://api.github.com/repos/git-lfs/git-lfs/releases/latest 2>/dev/null \
+            | grep -m1 '"tag_name"' | sed -E 's/.*"(v[^"]+)".*/\1/')
+  [ -n "$LFS_TAG" ] || LFS_TAG="v3.6.1"
+  LFS_URL="https://github.com/git-lfs/git-lfs/releases/download/${LFS_TAG}/git-lfs-linux-amd64-${LFS_TAG}.tar.gz"
+  echo "Version $LFS_TAG: $LFS_URL"
+  if curl -fsSL "$LFS_URL" -o /tmp/git-lfs.tgz; then
+    tar -xzf /tmp/git-lfs.tgz -C /tmp --wildcards '*/git-lfs'
+    install -m 755 /tmp/git-lfs-*/git-lfs "$HOME/bin/git-lfs"
+    rm -rf /tmp/git-lfs.tgz /tmp/git-lfs-*/
+  fi
+  export PATH="$HOME/bin:$PATH"
+fi
+git lfs version 2>/dev/null || true
 if git lfs version >/dev/null 2>&1; then
   for p in vendor/google/crosshatch; do
     [ -d "$p" ] || continue
