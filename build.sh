@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v26 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v27 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -821,9 +821,27 @@ def restore_hidl(dep):
     for f in names:
         t = g("show", f"FETCH_HEAD:{sub}/{f}").stdout
         if f == "Android.bp":
-            t = "// [crosshatch-24] autofix aus android-16.0.0_r1\n" + re.sub(r"gen_java\s*:\s*true", "gen_java: false", t)
+            t = "// [crosshatch-24] autofix aus android-16.0.0_r1\n" + force_no_java(t)
         write(os.path.join(dst, f), t)
     return True
+
+def force_no_java(t):
+    # hidl_interface erzeugt Java standardmäßig (auch ohne gen_java-Zeile) -> immer abschalten
+    t = re.sub(r"gen_java\s*:\s*true", "gen_java: false", t)
+    def fix(m):
+        blk = m.group(0)
+        return blk if "gen_java" in blk else blk.replace("{", "{\n    gen_java: false,", 1)
+    return re.sub(r"hidl_interface\s*\{.*?\n\}", fix, t, flags=re.S)
+
+# ---------- 0) bereits wiederhergestellte HIDL-Interfaces nachbessern (kein Java) ----------
+for root in ("hardware/interfaces", "frameworks/hardware/interfaces", "system/hardware/interfaces", "hardware/google/interfaces"):
+    for bp in glob.glob(os.path.join(base, root, "**/Android.bp"), recursive=True):
+        t = read(bp)
+        if "[crosshatch-24]" not in t:
+            continue
+        n = force_no_java(t)
+        if n != t:
+            write(bp, n); note(f"Java-Erzeugung abgeschaltet in {rel(bp)}")
 
 # ---------- 1) Soong: undefined / disabled module ----------
 pat = re.compile(r'error: ([^\s:]+\.bp):\d+:\d+: "([^"]+)" depends on (undefined|disabled) module "([^"]+)"\.?'
