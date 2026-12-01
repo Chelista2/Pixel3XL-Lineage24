@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v22 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v23 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -350,9 +350,22 @@ else:
 
 # --- In 24.0 in eigene Namespaces ausgelagerte Pixel-Module (z. B. libpixelstats, pixelatoms-cpp) ---
 # (Datei mit soong_namespace, zu importierender Namespace)
-EXTRA_NS = [
-    ("device/google/crosshatch/Android.bp", "hardware/google/pixel/pixelstats"),
-]
+# Alle Unter-Namespaces von hardware/google/pixel automatisch finden (pixelstats, health, ...)
+# und in Device- und Vendor-Tree importieren, damit nicht jeder einzeln einen Lauf kostet.
+PIXEL_NS = []
+_pr = os.path.join(base, "hardware/google/pixel")
+for root, dirs, fns in os.walk(_pr):
+    dirs[:] = [d for d in dirs if not d.startswith(".")]
+    if root != _pr and "Android.bp" in fns:
+        try:
+            if re.search(r"^soong_namespace\s*\{", open(os.path.join(root, "Android.bp"), encoding="utf-8", errors="ignore").read(), re.M):
+                PIXEL_NS.append(os.path.relpath(root, base))
+        except OSError:
+            pass
+PIXEL_NS.sort()
+print("Pixel-Unter-Namespaces:", PIXEL_NS)
+EXTRA_NS = [(f, ns) for ns in PIXEL_NS
+            for f in ("device/google/crosshatch/Android.bp", "vendor/google/crosshatch/Android.bp")]
 for bpf, ns in EXTRA_NS:
     if not os.path.isdir(os.path.join(base, ns)):
         print(f"WARNUNG: Namespace-Ordner fehlt: {ns}"); continue
