@@ -43,14 +43,14 @@ echo "::group::Git LFS (Vendor-Firmware)"
 if ! git lfs version >/dev/null 2>&1; then
   echo "git-lfs fehlt – lade statisches Binary nach ~/bin ..."
   mkdir -p "$HOME/bin"
-  LFS_TAG=$(curl -fsSL https://api.github.com/repos/git-lfs/git-lfs/releases/latest 2>/dev/null \
-            | grep -m1 '"tag_name"' | sed -E 's/.*"(v[^"]+)".*/\1/')
+  LFS_TAG=$( { curl -fsSL https://api.github.com/repos/git-lfs/git-lfs/releases/latest 2>/dev/null || true; } \
+            | grep '"tag_name"' | head -1 | sed -E 's/.*"(v[^"]+)".*/\1/' ) || true
   [ -n "$LFS_TAG" ] || LFS_TAG="v3.6.1"
   LFS_URL="https://github.com/git-lfs/git-lfs/releases/download/${LFS_TAG}/git-lfs-linux-amd64-${LFS_TAG}.tar.gz"
   echo "Version $LFS_TAG: $LFS_URL"
-  if curl -fsSL "$LFS_URL" -o /tmp/git-lfs.tgz; then
-    tar -xzf /tmp/git-lfs.tgz -C /tmp --wildcards '*/git-lfs'
-    install -m 755 /tmp/git-lfs-*/git-lfs "$HOME/bin/git-lfs"
+  if curl -fsSL "$LFS_URL" -o /tmp/git-lfs.tgz 2>/dev/null || curl -fsSL "https://github.com/git-lfs/git-lfs/releases/download/v3.6.1/git-lfs-linux-amd64-v3.6.1.tar.gz" -o /tmp/git-lfs.tgz; then
+    tar -xzf /tmp/git-lfs.tgz -C /tmp --wildcards '*/git-lfs' && \
+      install -m 755 /tmp/git-lfs-*/git-lfs "$HOME/bin/git-lfs" || echo "::warning::git-lfs entpacken fehlgeschlagen"
     rm -rf /tmp/git-lfs.tgz /tmp/git-lfs-*/
   fi
   export PATH="$HOME/bin:$PATH"
@@ -59,13 +59,9 @@ git lfs version 2>/dev/null || true
 if git lfs version >/dev/null 2>&1; then
   for p in vendor/google/crosshatch; do
     [ -d "$p" ] || continue
-    if [ -n "$(git -C "$p" lfs ls-files 2>/dev/null | head -1)" ]; then
-      echo "LFS pull in $p ..."
-      git -C "$p" lfs install --local >/dev/null 2>&1 || true
-      git -C "$p" lfs pull || echo "::warning::git lfs pull in $p fehlgeschlagen"
-    else
-      echo "$p: keine LFS-Dateien"
-    fi
+    echo "LFS pull in $p ($(git -C "$p" lfs ls-files 2>/dev/null | wc -l) LFS-Dateien) ..."
+    git -C "$p" lfs install --local >/dev/null 2>&1 || true
+    git -C "$p" lfs pull || echo "::warning::git lfs pull in $p fehlgeschlagen"
   done
 else
   echo "::warning::git-lfs ist nicht installiert (sudo apt install git-lfs)"
@@ -561,7 +557,8 @@ T_ANA=$(date +%s)
 run_logged m nothing
 echo $(( $(date +%s) - T_ANA )) > "$LAST_ANA_F"
 echo "Analyse-Dauer: $(( ($(date +%s) - T_ANA) / 60 )) min"
-run_logged mka bacon
+# -k: bei Compile-Fehlern weitermachen, damit alle Fehler in einem Lauf sichtbar werden
+run_logged mka -k bacon || { echo "::group::Alle FAILED-Stellen"; grep -a -A3 "^FAILED:" "$PROG" | head -400 || true; echo "::endgroup::"; exit 1; }
 
 rm -f "$FAIL_MARKER"
 df -h "$HOME"
