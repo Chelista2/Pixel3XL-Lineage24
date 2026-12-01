@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wird von .github/workflows/build.yml aufgerufen.
+# build.sh v18 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -17,11 +17,15 @@ FAIL_MARKER="$BUILD_DIR/.last_build_failed"
 mkdir -p "$BUILD_DIR"
 cd "$BUILD_DIR"
 
-if [ -f "$FAIL_MARKER" ] || [ "$FORCE_CLEAN" = "true" ]; then
-  echo "Lösche alten/fehlerhaften Build-Output (out/), Repos bleiben erhalten..."
+# out/ NUR bei force_clean löschen. Nach Fehlern bleibt out/ erhalten, damit
+# Soong (70 min) nicht neu analysieren muss, wenn sich nur .mk-Dateien ändern.
+if [ "$FORCE_CLEAN" = "true" ]; then
+  echo "force_clean: Lösche Build-Output (out/), Repos bleiben erhalten..."
   rm -rf "$BUILD_DIR/out"
-  rm -f "$FAIL_MARKER"
+elif [ -f "$FAIL_MARKER" ]; then
+  echo "Letzter Lauf fehlgeschlagen – out/ bleibt erhalten (bei kaputtem out/: force_clean)"
 fi
+rm -f "$FAIL_MARKER"
 
 touch "$FAIL_MARKER"
 
@@ -424,7 +428,8 @@ for name in NEEDED:
             if not blk:
                 continue
             d = os.path.dirname(bp)
-            out = os.path.join(base, "crosshatch-compat", name)
+            final = os.path.join(base, "crosshatch-compat", name)
+            out = final + ".new"
             shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
             files = git(repo, "ls-tree", "-r", "--name-only", "FETCH_HEAD", "--", d or ".").stdout.split()
             n = 0
@@ -437,7 +442,19 @@ for name in NEEDED:
             if "versions" not in blk and "unstable" not in blk:
                 blk = blk.replace("{", "{\n    unstable: true,", 1)
             open(os.path.join(out, "Android.bp"), "w").write("// aus " + repo + " (lineage-23.0) wiederhergestellt\n" + blk + "\n")
-            print(f"OK: {name} aus {repo}/{bp} wiederhergestellt ({n} AIDL-Dateien) -> crosshatch-compat/{name}")
+            def snap(d):
+                r = {}
+                for root, _, fs in os.walk(d):
+                    for f in fs:
+                        fp = os.path.join(root, f)
+                        r[os.path.relpath(fp, d)] = open(fp, "rb").read()
+                return r
+            if os.path.isdir(final) and snap(final) == snap(out):
+                shutil.rmtree(out)
+                print(f"HINWEIS: {name} unverändert (keine Soong-Neuanalyse nötig)")
+            else:
+                shutil.rmtree(final, ignore_errors=True); os.rename(out, final)
+                print(f"OK: {name} aus {repo}/{bp} wiederhergestellt ({n} AIDL-Dateien) -> crosshatch-compat/{name}")
             print(blk)
             found = True
             break
@@ -495,6 +512,31 @@ run_logged() {
   kill $HB 2>/dev/null; wait $HB 2>/dev/null; HB=""
   return $rc
 }
+
+# --- Kati: firmware_mnt wird in 24.0 von vendor/lineage (mkdir.mk / Soong) angelegt ---
+# Die alte Regel in AndroidBoard.mk definiert dasselbe Ziel -> "overriding commands".
+# Nur die Regel auskommentieren; das Verzeichnis entsteht weiterhin über Soong.
+python3 - << 'EOF'
+import os, re, glob
+base = os.environ["BUILD_DIR"]
+DIRS = ["firmware_mnt"]
+for p in glob.glob(os.path.join(base, "device/google/crosshatch/**/*.mk"), recursive=True):
+    s = open(p, encoding="utf-8").read()
+    targets = []
+    for d in DIRS:
+        targets.append(re.escape("$(TARGET_OUT_VENDOR)/" + d))
+        for m in re.finditer(r"^\s*([A-Za-z0-9_]+)\s*:?=\s*\$\(TARGET_OUT_VENDOR\)/" + d + r"\s*$", s, re.M):
+            targets.append(re.escape("$(" + m.group(1) + ")"))
+    new = s
+    for t in targets:
+        rule = re.compile(r"^(" + t + r"\s*:(?!=)[^\n]*\n(?:\t[^\n]*\n)*)", re.M)
+        new = rule.sub(lambda m: "".join("# [crosshatch-24] " + l + "\n" for l in m.group(1).splitlines()), new)
+    if new != s:
+        open(p, "w", encoding="utf-8").write(new)
+        print(f"OK: firmware_mnt-Regel auskommentiert in {os.path.relpath(p, base)}")
+    elif "firmware_mnt" in s:
+        print(f"HINWEIS: {os.path.relpath(p, base)} enthält firmware_mnt, nichts zu tun (schon gepatcht?)")
+EOF
 
 source build/envsetup.sh
 lunch lineage_crosshatch trunk_staging userdebug
