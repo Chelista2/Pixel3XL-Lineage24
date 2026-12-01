@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v24 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v25 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -792,16 +792,19 @@ def disable_module(bpfile, mod):
                 write(x, n)
     return True
 
+HIDL_RE = r"(android\.hardware|android\.frameworks|android\.system|hardware\.google)\.([a-z0-9_.]+)@(\d+\.\d+)$"
+
 def restore_hidl(dep):
     # android.hardware.foo.bar@1.0 -> hardware/interfaces/foo/bar/1.0 (aus AOSP 16)
-    m = re.match(r"android\.(hardware|frameworks|system)\.([a-z0-9_.]+)@(\d+\.\d+)$", dep)
+    m = re.match(HIDL_RE, dep)
     if not m:
         return False
     kind, pkg, ver = m.groups()
     repo, url = {
-        "hardware": ("hardware/interfaces", "https://android.googlesource.com/platform/hardware/interfaces"),
-        "frameworks": ("frameworks/hardware/interfaces", "https://android.googlesource.com/platform/frameworks/hardware/interfaces"),
-        "system": ("system/hardware/interfaces", "https://android.googlesource.com/platform/system/hardware/interfaces"),
+        "android.hardware": ("hardware/interfaces", "https://android.googlesource.com/platform/hardware/interfaces"),
+        "android.frameworks": ("frameworks/hardware/interfaces", "https://android.googlesource.com/platform/frameworks/hardware/interfaces"),
+        "android.system": ("system/hardware/interfaces", "https://android.googlesource.com/platform/system/hardware/interfaces"),
+        "hardware.google": ("hardware/google/interfaces", "https://android.googlesource.com/platform/hardware/google/interfaces"),
     }[kind]
     sub = pkg.replace(".", "/") + "/" + ver
     rp = os.path.join(base, repo)
@@ -838,7 +841,7 @@ for bpfile, mod, kind, dep, tail in pat.findall(log):
             note(f"Namespace {ns} in {own.group(1)} importiert (für {dep})")
             continue
     # b) gelöschtes HIDL-Interface -> aus Android 16 zurückholen
-    if kind == "undefined" and re.match(r"android\.(hardware|frameworks|system)\.[a-z0-9_.]+@\d+\.\d+$", dep):
+    if kind == "undefined" and re.match(HIDL_RE, dep):
         if once(f"hidl:{dep}") and restore_hidl(dep):
             note(f"HIDL-Interface {dep} aus Android 16 wiederhergestellt (für {mod})")
             continue
