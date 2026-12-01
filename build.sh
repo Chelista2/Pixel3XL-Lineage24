@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v18 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v19 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -516,26 +516,75 @@ run_logged() {
 # --- Kati: firmware_mnt wird in 24.0 von vendor/lineage (mkdir.mk / Soong) angelegt ---
 # Die alte Regel in AndroidBoard.mk definiert dasselbe Ziel -> "overriding commands".
 # Nur die Regel auskommentieren; das Verzeichnis entsteht weiterhin über Soong.
+# --- Android 17: HIDL dumpstate@1.0/1.1 gibt es nicht mehr -> Dumpstate-HAL weglassen
+# (nur für Bugreports, nicht zum Booten nötig) ---
 python3 - << 'EOF'
 import os, re, glob
 base = os.environ["BUILD_DIR"]
+DEV = os.path.join(base, "device/google/crosshatch")
+rel = lambda p: os.path.relpath(p, base)
+mks = glob.glob(os.path.join(DEV, "**/*.mk"), recursive=True)
+srcs = {p: open(p, encoding="utf-8").read() for p in mks}
+
+# 1) firmware_mnt-Regel(n) – Variablen aus ALLEN .mk sammeln (Definition kann in BoardConfig stehen)
 DIRS = ["firmware_mnt"]
-for p in glob.glob(os.path.join(base, "device/google/crosshatch/**/*.mk"), recursive=True):
-    s = open(p, encoding="utf-8").read()
-    targets = []
-    for d in DIRS:
-        targets.append(re.escape("$(TARGET_OUT_VENDOR)/" + d))
-        for m in re.finditer(r"^\s*([A-Za-z0-9_]+)\s*:?=\s*\$\(TARGET_OUT_VENDOR\)/" + d + r"\s*$", s, re.M):
+targets = []
+for d in DIRS:
+    targets.append(re.escape("$(TARGET_OUT_VENDOR)/" + d))
+    for s in srcs.values():
+        for m in re.finditer(r"^\s*([A-Za-z0-9_]+)\s*[:?]?=\s*\$\(TARGET_OUT_VENDOR\)/" + d + r"/?\s*$", s, re.M):
             targets.append(re.escape("$(" + m.group(1) + ")"))
+targets = sorted(set(targets))
+print("firmware_mnt-Ziele:", [t.replace("\\", "") for t in targets])
+for p, s in srcs.items():
     new = s
     for t in targets:
         rule = re.compile(r"^(" + t + r"\s*:(?!=)[^\n]*\n(?:\t[^\n]*\n)*)", re.M)
         new = rule.sub(lambda m: "".join("# [crosshatch-24] " + l + "\n" for l in m.group(1).splitlines()), new)
     if new != s:
-        open(p, "w", encoding="utf-8").write(new)
-        print(f"OK: firmware_mnt-Regel auskommentiert in {os.path.relpath(p, base)}")
-    elif "firmware_mnt" in s:
-        print(f"HINWEIS: {os.path.relpath(p, base)} enthält firmware_mnt, nichts zu tun (schon gepatcht?)")
+        srcs[p] = new
+        print(f"OK: firmware_mnt-Regel auskommentiert in {rel(p)}")
+
+# 2) dumpstate-HIDL-Service aus PRODUCT_PACKAGES entfernen
+def drop_token(s, tok):
+    lines = s.split("\n"); out = []
+    for l in lines:
+        if re.search(r"(^|\s)" + re.escape(tok) + r"(\s|\\|$)", l) and not l.lstrip().startswith("#"):
+            stripped = re.sub(r"(^|\s)" + re.escape(tok) + r"(?=\s|\\|$)", " ", l)
+            body = stripped.rstrip().rstrip("\\").strip()
+            if re.fullmatch(r"[A-Za-z0-9_]*\s*\+?:?=", body) or body == "":
+                # Zeile enthielt nur das Token (oder "PRODUCT_PACKAGES +=" + Token)
+                if not l.rstrip().endswith("\\") and out and out[-1].rstrip().endswith("\\") and body == "":
+                    out[-1] = out[-1].rstrip()[:-1].rstrip()
+                if body == "":
+                    continue
+            l = stripped
+        out.append(l)
+    return "\n".join(out)
+DS = "android.hardware.dumpstate@1.1-service.crosshatch"
+for p, s in srcs.items():
+    n = drop_token(s, DS)
+    if n != s:
+        srcs[p] = n; print(f"OK: {DS} aus {rel(p)} entfernt")
+
+for p in mks:
+    if srcs[p] != open(p, encoding="utf-8").read():
+        open(p, "w", encoding="utf-8").write(srcs[p])
+
+# 3) Soong-Modul deaktivieren
+bp = os.path.join(DEV, "dumpstate/Android.bp")
+if os.path.exists(bp):
+    os.rename(bp, bp + ".disabled-a17"); print("OK: dumpstate/Android.bp deaktiviert")
+else:
+    print("HINWEIS: dumpstate/Android.bp schon deaktiviert")
+
+# 4) dumpstate-HIDL aus VINTF-Manifesten entfernen
+hal = re.compile(r'[ \t]*<hal format="hidl"[^>]*>(?:(?!</hal>).)*?<name>android\.hardware\.dumpstate</name>.*?</hal>[ \t]*\n?', re.S)
+for x in glob.glob(os.path.join(DEV, "**/*.xml"), recursive=True):
+    t = open(x, encoding="utf-8").read()
+    t2 = hal.sub("", t)
+    if t2 != t:
+        open(x, "w", encoding="utf-8").write(t2); print(f"OK: dumpstate-HIDL aus {rel(x)} entfernt")
 EOF
 
 source build/envsetup.sh
