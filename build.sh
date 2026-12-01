@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v25 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v26 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -829,8 +829,12 @@ def restore_hidl(dep):
 pat = re.compile(r'error: ([^\s:]+\.bp):\d+:\d+: "([^"]+)" depends on (undefined|disabled) module "([^"]+)"\.?'
                  r'((?:\n(?!error:).*)*)')
 stop_reasons = []
+handled = set()
 for bpfile, mod, kind, dep, tail in pat.findall(log):
-    key_ns = None
+    # HIDL-Hilfsmodule (foo@1.0_interface, _genc++, -V1.0-java ...) -> Interface-Name
+    hdep = re.sub(r"(_interface|_genc\+\+(_headers)?|-adapter-helper|-hidl-lint)$", "", dep)
+    if hdep in handled:
+        continue
     mns = re.search(r'Module "' + re.escape(dep) + r'" can be found in these namespaces: \[([^\]]*)\]', tail)
     own = re.search(r'Module "' + re.escape(mod) + r'" is defined in namespace "([^"]+)"', tail)
     # a) Modul existiert in anderem Namespace -> importieren
@@ -841,9 +845,10 @@ for bpfile, mod, kind, dep, tail in pat.findall(log):
             note(f"Namespace {ns} in {own.group(1)} importiert (für {dep})")
             continue
     # b) gelöschtes HIDL-Interface -> aus Android 16 zurückholen
-    if kind == "undefined" and re.match(HIDL_RE, dep):
-        if once(f"hidl:{dep}") and restore_hidl(dep):
-            note(f"HIDL-Interface {dep} aus Android 16 wiederhergestellt (für {mod})")
+    if kind == "undefined" and re.match(HIDL_RE, hdep):
+        if once(f"hidl:{hdep}") and restore_hidl(hdep):
+            handled.add(hdep)
+            note(f"HIDL-Interface {hdep} aus Android 16 wiederhergestellt (für {mod})")
             continue
     # c) Gerätemodul abschalten (Bringup), wenn nicht essentiell
     if bpfile.startswith(DISABLE_OK) and not ESSENTIAL.search(mod):
