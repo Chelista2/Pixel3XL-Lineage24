@@ -51,7 +51,7 @@
 | **Wi-Fi & Bluetooth** | ⚠️ | untested / still in Work — pairs exclusively with haunted smart fridges |
 | **RIL (Calls / SMS / Data)** | ⚠️ | untested / still in Work — emergency calls only (including 911 for your sanity) |
 | **Camera (Front / Back)** | ⚠️ | untested / still in Work — front cam captures existential dread in 4K |
-| **Audio & Speakers** | ⚠️ | untested / still in Work — plays Enigma at max volume on boot |
+| **Audio & Speakers** | ⚠️ | untested / still in Work — asks you to make the sound |
 | **Fingerprint Sensor** | ⚠️ | untested / still in Work — unlocks if you whisper "please" |
 | **NFC / Google Pay** | ⚠️ | untested / still in Work — pays with hopes, dreams, and lint |
 | **SELinux** | ⚠️ | untested / still in Work — currently negotiating a ceasefire |
