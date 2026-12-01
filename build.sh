@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v21 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v22 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -530,6 +530,42 @@ run_logged() {
   kill $HB 2>/dev/null; wait $HB 2>/dev/null; HB=""
   return $rc
 }
+
+# --- In Android 17 entfernte HIDL-Interfaces, die Vendor-Blobs noch brauchen, aus AOSP 16 zurückholen ---
+# Wird an den Originalpfad gelegt (hidl-gen braucht den Package-Root-Pfad).
+python3 - << 'EOF'
+import os, re, subprocess
+base = os.environ["BUILD_DIR"]
+# (Repo-Pfad, Unterordner, Ref, URL)
+HIDL = [
+    ("frameworks/hardware/interfaces", "stats/1.0", "refs/tags/android-16.0.0_r1",
+     "https://android.googlesource.com/platform/frameworks/hardware/interfaces"),
+]
+def git(repo, *a):
+    return subprocess.run(["git", "-C", os.path.join(base, repo), *a], capture_output=True, text=True)
+for repo, sub, ref, url in HIDL:
+    dst = os.path.join(base, repo, sub)
+    bp = os.path.join(dst, "Android.bp")
+    if os.path.exists(bp) and "hidl_interface" in open(bp).read() and "[crosshatch-24]" not in open(bp).read():
+        print(f"HINWEIS: {repo}/{sub} existiert im Tree – nichts zu tun"); continue
+    if git(repo, "fetch", "--depth=1", url, ref).returncode != 0:
+        print(f"WARNUNG: {ref} von {url} nicht abrufbar"); continue
+    files = [f for f in git(repo, "ls-tree", "--name-only", f"FETCH_HEAD:{sub}").stdout.split()
+             if f.endswith(".hal") or f == "Android.bp"]
+    new = {}
+    for f in files:
+        t = git(repo, "show", f"FETCH_HEAD:{sub}/{f}").stdout
+        if f == "Android.bp":
+            t = "// [crosshatch-24] aus " + ref + " wiederhergestellt\n" + re.sub(r"gen_java\s*:\s*true", "gen_java: false", t)
+        new[f] = t
+    os.makedirs(dst, exist_ok=True)
+    changed = 0
+    for f, t in new.items():
+        fp = os.path.join(dst, f)
+        if not os.path.exists(fp) or open(fp).read() != t:
+            open(fp, "w").write(t); changed += 1
+    print(f"OK: {repo}/{sub} ({len(new)} Dateien, {changed} geändert) aus {ref}")
+EOF
 
 # --- Kati: firmware_mnt wird in 24.0 von vendor/lineage (mkdir.mk / Soong) angelegt ---
 # Die alte Regel in AndroidBoard.mk definiert dasselbe Ziel -> "overriding commands".
