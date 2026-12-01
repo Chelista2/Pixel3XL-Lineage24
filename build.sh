@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v23 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v24 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -662,6 +662,216 @@ for _, _, name in DROP:
             open(x, "w", encoding="utf-8").write(t2); print(f"OK: {name} (HIDL) aus {rel(x)} entfernt")
 EOF
 
+# --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
+if [ "${MINIMAL:-true}" = "true" ]; then
+  BC=device/google/crosshatch/BoardConfig-common.mk
+  if [ -f "$BC" ] && ! grep -q "androidboot.selinux=permissive" "$BC"; then
+    printf '\n# crosshatch-24 bringup\nBOARD_KERNEL_CMDLINE += androidboot.selinux=permissive\n' >> "$BC"
+    echo "OK: SELinux permissive (Bringup) in $BC"
+  fi
+fi
+
+# --- Auto-Fix-Skript (behebt bekannte Soong/Kati-Fehlerarten selbst und baut weiter) ---
+cat > "$BUILD_DIR/.autofix.py" << 'AFEOF'
+#!/usr/bin/env python3
+# Auto-Fix für Soong/Kati-Fehler (crosshatch-24 Bringup)
+# Aufruf: autofix.py <build-log>   -> Exit 0 = mindestens ein Fix angewendet, 1 = nichts mehr machbar
+import os, re, sys, glob, json, subprocess
+
+base = os.environ["BUILD_DIR"]
+log = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+log = re.sub(r"\x1b?\[[0-9;]*m", "", log)  # Farbcodes weg
+STATE = os.path.join(base, ".autofix_state.json")
+REPORT = os.path.join(base, "crosshatch-autofix.log")
+state = json.load(open(STATE)) if os.path.exists(STATE) else {"done": []}
+rel = lambda p: os.path.relpath(p, base)
+applied = []
+
+# Hier darf automatisch deaktiviert werden (Gerätecode, keine Plattform)
+DISABLE_OK = ("device/google/crosshatch/", "vendor/google/crosshatch/", "device/google/gs-common/",
+              "hardware/google/pixel/", "hardware/qcom/sdm845/", "hardware/google/camera/",
+              "hardware/google/av/", "packages/apps/ElmyraService/")
+# Diese nie automatisch abschalten (nötig zum Booten/Touch/Entsperren)
+ESSENTIAL = re.compile(r"health|power(?!\.stats|stats)|keymaster|keymint|gatekeeper|keystore|composer|gralloc|"
+                       r"allocator|mapper|hwcomposer|boot|vold|init|servicemanager|display|libsdm|drm|touch|"
+                       r"thermal|weaver|citadel|nos_|oemlock", re.I)
+
+def note(msg):
+    print("AUTOFIX: " + msg)
+    applied.append(msg)
+
+def once(key):
+    if key in state["done"]:
+        return False
+    state["done"].append(key)
+    return True
+
+def read(p): return open(p, encoding="utf-8", errors="ignore").read()
+def write(p, t): open(p, "w", encoding="utf-8").write(t)
+
+# ---------- Helfer ----------
+def add_ns_import(bp, ns):
+    if not os.path.exists(bp):
+        return False
+    src = read(bp)
+    m = re.search(r"soong_namespace\s*\{(.*?)\n\}", src, re.S)
+    if not m or f'"{ns}"' in m.group(0):
+        return False
+    block = m.group(0)
+    if re.search(r"imports\s*:\s*\[", block):
+        new = re.sub(r"(imports\s*:\s*\[)", r'\1\n        "' + ns + '",', block, count=1)
+    else:
+        new = block.replace("soong_namespace {", 'soong_namespace {\n    imports: ["' + ns + '"],', 1)
+    write(bp, src.replace(block, new, 1))
+    return True
+
+def add_product_ns(ns):
+    mk = os.path.join(base, "device/google/crosshatch/device.mk")
+    if not os.path.exists(mk):
+        return
+    line = f"PRODUCT_SOONG_NAMESPACES += {ns}"
+    if line not in read(mk):
+        open(mk, "a", encoding="utf-8").write("\n# crosshatch-24 autofix\n" + line + "\n")
+
+def module_block(src, name):
+    i = src.find(f'name: "{name}"')
+    if i < 0:
+        return None
+    start = src.rfind("{", 0, i)
+    # Modultyp-Zeile davor
+    ls = src.rfind("\n", 0, start) + 1
+    depth, j = 0, start
+    while j < len(src):
+        depth += {"{": 1, "}": -1}.get(src[j], 0)
+        j += 1
+        if depth == 0:
+            break
+    return ls, start, j
+
+def drop_token(s, tok):
+    out = []
+    for l in s.split("\n"):
+        if not l.lstrip().startswith("#") and re.search(r"(^|\s)" + re.escape(tok) + r"(\s|\\|$)", l):
+            stripped = re.sub(r"(^|\s)" + re.escape(tok) + r"(?=\s|\\|$)", " ", l)
+            body = stripped.rstrip().rstrip("\\").strip()
+            if body == "":
+                if not l.rstrip().endswith("\\") and out and out[-1].rstrip().endswith("\\"):
+                    out[-1] = out[-1].rstrip()[:-1].rstrip()
+                continue
+            l = stripped
+        out.append(l)
+    return "\n".join(out)
+
+def disable_module(bpfile, mod):
+    p = os.path.join(base, bpfile)
+    if not os.path.exists(p):
+        return False
+    src = read(p)
+    b = module_block(src, mod)
+    if not b:
+        return False
+    ls, start, end = b
+    blk = src[start:end]
+    if re.search(r"^\s*enabled\s*:\s*false", blk, re.M):
+        return False
+    write(p, src[:start + 1] + "\n    enabled: false, // crosshatch-24 autofix" + src[start + 1:])
+    # aus PRODUCT_PACKAGES entfernen
+    for mk in glob.glob(os.path.join(base, "device/google/crosshatch/**/*.mk"), recursive=True) + \
+              glob.glob(os.path.join(base, "vendor/google/crosshatch/**/*.mk"), recursive=True):
+        t = read(mk); n = drop_token(t, mod)
+        if n != t:
+            write(mk, n)
+    # HIDL-Service -> HAL-Eintrag im VINTF-Manifest entfernen
+    m = re.match(r"(android\.hardware\.[a-z0-9_.]+)@[\d.]+-(?:service|impl)", mod)
+    if m:
+        hal = re.compile(r'[ \t]*<hal format="hidl"[^>]*>(?:(?!</hal>).)*?<name>' + re.escape(m.group(1)) +
+                         r'</name>.*?</hal>[ \t]*\n?', re.S)
+        for x in glob.glob(os.path.join(base, "device/google/crosshatch/**/*.xml"), recursive=True):
+            t = read(x); n = hal.sub("", t)
+            if n != t:
+                write(x, n)
+    return True
+
+def restore_hidl(dep):
+    # android.hardware.foo.bar@1.0 -> hardware/interfaces/foo/bar/1.0 (aus AOSP 16)
+    m = re.match(r"android\.(hardware|frameworks|system)\.([a-z0-9_.]+)@(\d+\.\d+)$", dep)
+    if not m:
+        return False
+    kind, pkg, ver = m.groups()
+    repo, url = {
+        "hardware": ("hardware/interfaces", "https://android.googlesource.com/platform/hardware/interfaces"),
+        "frameworks": ("frameworks/hardware/interfaces", "https://android.googlesource.com/platform/frameworks/hardware/interfaces"),
+        "system": ("system/hardware/interfaces", "https://android.googlesource.com/platform/system/hardware/interfaces"),
+    }[kind]
+    sub = pkg.replace(".", "/") + "/" + ver
+    rp = os.path.join(base, repo)
+    if not os.path.isdir(rp):
+        return False
+    g = lambda *a: subprocess.run(["git", "-C", rp, *a], capture_output=True, text=True)
+    if g("fetch", "--depth=1", url, "refs/tags/android-16.0.0_r1").returncode != 0:
+        return False
+    names = [f for f in g("ls-tree", "--name-only", f"FETCH_HEAD:{sub}").stdout.split()
+             if f.endswith(".hal") or f == "Android.bp"]
+    if "Android.bp" not in names:
+        return False
+    dst = os.path.join(rp, sub); os.makedirs(dst, exist_ok=True)
+    for f in names:
+        t = g("show", f"FETCH_HEAD:{sub}/{f}").stdout
+        if f == "Android.bp":
+            t = "// [crosshatch-24] autofix aus android-16.0.0_r1\n" + re.sub(r"gen_java\s*:\s*true", "gen_java: false", t)
+        write(os.path.join(dst, f), t)
+    return True
+
+# ---------- 1) Soong: undefined / disabled module ----------
+pat = re.compile(r'error: ([^\s:]+\.bp):\d+:\d+: "([^"]+)" depends on (undefined|disabled) module "([^"]+)"\.?'
+                 r'((?:\n(?!error:).*)*)')
+stop_reasons = []
+for bpfile, mod, kind, dep, tail in pat.findall(log):
+    key_ns = None
+    mns = re.search(r'Module "' + re.escape(dep) + r'" can be found in these namespaces: \[([^\]]*)\]', tail)
+    own = re.search(r'Module "' + re.escape(mod) + r'" is defined in namespace "([^"]+)"', tail)
+    # a) Modul existiert in anderem Namespace -> importieren
+    if kind == "undefined" and mns and own:
+        ns = re.findall(r'"([^"]+)"', mns.group(1))[0]
+        if once(f"ns:{own.group(1)}:{ns}") and add_ns_import(os.path.join(base, own.group(1), "Android.bp"), ns):
+            add_product_ns(ns)
+            note(f"Namespace {ns} in {own.group(1)} importiert (für {dep})")
+            continue
+    # b) gelöschtes HIDL-Interface -> aus Android 16 zurückholen
+    if kind == "undefined" and re.match(r"android\.(hardware|frameworks|system)\.[a-z0-9_.]+@\d+\.\d+$", dep):
+        if once(f"hidl:{dep}") and restore_hidl(dep):
+            note(f"HIDL-Interface {dep} aus Android 16 wiederhergestellt (für {mod})")
+            continue
+    # c) Gerätemodul abschalten (Bringup), wenn nicht essentiell
+    if bpfile.startswith(DISABLE_OK) and not ESSENTIAL.search(mod):
+        if once(f"off:{mod}") and disable_module(bpfile, mod):
+            note(f"Modul {mod} deaktiviert ({bpfile}) – fehlte: {dep}")
+            continue
+    stop_reasons.append(f"{mod} ({bpfile}) braucht {dep} – nicht automatisch lösbar"
+                        + (" [essentiell]" if ESSENTIAL.search(mod) else ""))
+
+# ---------- 2) Kati: overriding commands ----------
+for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
+    if not mk.startswith(DISABLE_OK) or not once(f"kati:{mk}:{line}"):
+        continue
+    p = os.path.join(base, mk); L = read(p).split("\n"); i = int(line) - 1
+    if 0 <= i < len(L) and not L[i].startswith("#"):
+        L[i] = "# [autofix] " + L[i]; i += 1
+        while i < len(L) and L[i].startswith("\t"):
+            L[i] = "# [autofix] " + L[i]; i += 1
+        write(p, "\n".join(L)); note(f"Doppelte Make-Regel in {mk}:{line} auskommentiert")
+
+json.dump(state, open(STATE, "w"), indent=1)
+with open(REPORT, "a", encoding="utf-8") as f:
+    for a in applied:
+        f.write(a + "\n")
+    for s in stop_reasons:
+        f.write("OFFEN: " + s + "\n")
+for s in stop_reasons:
+    print("AUTOFIX OFFEN: " + s)
+sys.exit(0 if applied else 1)
+AFEOF
+
 source build/envsetup.sh
 lunch lineage_crosshatch trunk_staging userdebug
 
@@ -720,7 +930,24 @@ EOF
 fi
 
 T_ANA=$(date +%s)
-run_logged m nothing
+AUTOFIX_MAX=${AUTOFIX_MAX:-40}
+mkdir -p "$GITHUB_WORKSPACE/logs"
+for VERSUCH in $(seq 1 "$AUTOFIX_MAX"); do
+  echo "::group::Analyse – Versuch $VERSUCH/$AUTOFIX_MAX"
+  if run_logged m nothing; then echo "::endgroup::"; break; fi
+  echo "::endgroup::"
+  if ! python3 "$BUILD_DIR/.autofix.py" "$PROG"; then
+    echo "::error::Fehler ist nicht automatisch lösbar – siehe 'AUTOFIX OFFEN' oben"
+    cp -f "$BUILD_DIR/crosshatch-autofix.log" "$GITHUB_WORKSPACE/logs/" 2>/dev/null || true
+    grep -a -B1 -A4 "error:" "$PROG" | head -80 || true
+    exit 1
+  fi
+  [ "$VERSUCH" = "$AUTOFIX_MAX" ] && { echo "::error::Auto-Fix-Limit erreicht"; exit 1; }
+done
+cp -f "$BUILD_DIR/crosshatch-autofix.log" "$GITHUB_WORKSPACE/logs/" 2>/dev/null || true
+if [ -f "$BUILD_DIR/crosshatch-autofix.log" ]; then
+  echo "::group::Automatisch behobene/abgeschaltete Sachen (bisher)"; cat "$BUILD_DIR/crosshatch-autofix.log"; echo "::endgroup::"
+fi
 echo $(( $(date +%s) - T_ANA )) > "$LAST_ANA_F"
 echo "Analyse-Dauer: $(( ($(date +%s) - T_ANA) / 60 )) min"
 # -k: bei Compile-Fehlern weitermachen, damit alle Fehler in einem Lauf sichtbar werden
