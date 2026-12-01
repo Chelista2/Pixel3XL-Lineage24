@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v19 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v20 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -561,30 +561,38 @@ def drop_token(s, tok):
             l = stripped
         out.append(l)
     return "\n".join(out)
-DS = "android.hardware.dumpstate@1.1-service.crosshatch"
-for p, s in srcs.items():
-    n = drop_token(s, DS)
-    if n != s:
-        srcs[p] = n; print(f"OK: {DS} aus {rel(p)} entfernt")
+# Alte HIDL-Services, die in Android 17 nicht mehr bauen -> komplett weglassen
+# (Ordner mit Android.bp, Paketname in PRODUCT_PACKAGES, HAL-Name im VINTF-Manifest)
+DROP = [
+    ("dumpstate",  "android.hardware.dumpstate@1.1-service.crosshatch", "android.hardware.dumpstate"),
+    ("powerstats", "android.hardware.power.stats@1.0-service.pixel",    "android.hardware.power.stats"),
+]
+for _, pkg, _ in DROP:
+    for p, s in srcs.items():
+        n = drop_token(s, pkg)
+        if n != s:
+            srcs[p] = n; print(f"OK: {pkg} aus {rel(p)} entfernt")
 
 for p in mks:
     if srcs[p] != open(p, encoding="utf-8").read():
         open(p, "w", encoding="utf-8").write(srcs[p])
 
-# 3) Soong-Modul deaktivieren
-bp = os.path.join(DEV, "dumpstate/Android.bp")
-if os.path.exists(bp):
-    os.rename(bp, bp + ".disabled-a17"); print("OK: dumpstate/Android.bp deaktiviert")
-else:
-    print("HINWEIS: dumpstate/Android.bp schon deaktiviert")
+# 3) Soong-Module deaktivieren
+for d, _, _ in DROP:
+    bp = os.path.join(DEV, d, "Android.bp")
+    if os.path.exists(bp):
+        os.rename(bp, bp + ".disabled-a17"); print(f"OK: {d}/Android.bp deaktiviert")
+    elif os.path.exists(bp + ".disabled-a17"):
+        print(f"HINWEIS: {d}/Android.bp schon deaktiviert")
 
-# 4) dumpstate-HIDL aus VINTF-Manifesten entfernen
-hal = re.compile(r'[ \t]*<hal format="hidl"[^>]*>(?:(?!</hal>).)*?<name>android\.hardware\.dumpstate</name>.*?</hal>[ \t]*\n?', re.S)
-for x in glob.glob(os.path.join(DEV, "**/*.xml"), recursive=True):
-    t = open(x, encoding="utf-8").read()
-    t2 = hal.sub("", t)
-    if t2 != t:
-        open(x, "w", encoding="utf-8").write(t2); print(f"OK: dumpstate-HIDL aus {rel(x)} entfernt")
+# 4) HIDL-Einträge aus VINTF-Manifesten entfernen
+for _, _, name in DROP:
+    hal = re.compile(r'[ \t]*<hal format="hidl"[^>]*>(?:(?!</hal>).)*?<name>' + re.escape(name) + r'</name>.*?</hal>[ \t]*\n?', re.S)
+    for x in glob.glob(os.path.join(DEV, "**/*.xml"), recursive=True):
+        t = open(x, encoding="utf-8").read()
+        t2 = hal.sub("", t)
+        if t2 != t:
+            open(x, "w", encoding="utf-8").write(t2); print(f"OK: {name} (HIDL) aus {rel(x)} entfernt")
 EOF
 
 source build/envsetup.sh
