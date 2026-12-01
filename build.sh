@@ -37,6 +37,27 @@ cp -f "$GITHUB_WORKSPACE/local_manifests/crosshatch.xml" .repo/local_manifests/c
 
 repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
 
+# --- Git-LFS-Dateien (Firmware-Images im Vendor-Tree) wirklich herunterladen ---
+echo "::group::Git LFS (Vendor-Firmware)"
+if git lfs version >/dev/null 2>&1; then
+  for p in vendor/google/crosshatch; do
+    [ -d "$p" ] || continue
+    if [ -n "$(git -C "$p" lfs ls-files 2>/dev/null | head -1)" ]; then
+      echo "LFS pull in $p ..."
+      git -C "$p" lfs install --local >/dev/null 2>&1 || true
+      git -C "$p" lfs pull || echo "::warning::git lfs pull in $p fehlgeschlagen"
+    else
+      echo "$p: keine LFS-Dateien"
+    fi
+  done
+else
+  echo "::warning::git-lfs ist nicht installiert (sudo apt install git-lfs)"
+fi
+ls -la vendor/google/crosshatch/radio/ 2>/dev/null | head -15 || true
+file vendor/google/crosshatch/radio/abl.img 2>/dev/null || true
+sha1sum vendor/google/crosshatch/radio/abl.img 2>/dev/null || true
+echo "::endgroup::"
+
 # lineage.dependencies rekursiv auflösen (macht sonst roomservice/breakfast).
 # Fehlende Repos -> .repo/local_manifests/crosshatch-deps.xml (Branch lineage-23.0)
 echo "::group::lineage.dependencies von device/google/crosshatch"
