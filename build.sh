@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v20 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v21 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -347,6 +347,24 @@ if target_mk:
             print(f"HINWEIS: {ns} schon in {os.path.relpath(target_mk, base)}")
 else:
     print("WARNUNG: keine .mk mit PRODUCT_SOONG_NAMESPACES + sdm845 in device/google/crosshatch gefunden")
+
+# --- In 24.0 in eigene Namespaces ausgelagerte Pixel-Module (z. B. libpixelstats, pixelatoms-cpp) ---
+# (Datei mit soong_namespace, zu importierender Namespace)
+EXTRA_NS = [
+    ("device/google/crosshatch/Android.bp", "hardware/google/pixel/pixelstats"),
+]
+for bpf, ns in EXTRA_NS:
+    if not os.path.isdir(os.path.join(base, ns)):
+        print(f"WARNUNG: Namespace-Ordner fehlt: {ns}"); continue
+    add_ns_import(bpf, ns)
+    if target_mk:
+        t = open(target_mk, encoding="utf-8").read()
+        line = f"PRODUCT_SOONG_NAMESPACES += {ns}"
+        if line not in t:
+            open(target_mk, "a", encoding="utf-8").write("\n# crosshatch-24 bringup\n" + line + "\n")
+            print(f"OK: {line} -> {os.path.relpath(target_mk, base)}")
+        else:
+            print(f"HINWEIS: {ns} schon in {os.path.relpath(target_mk, base)}")
 
 # --- soong_config_set -> soong_config_set_bool, wo Android-17-Android.bp bool-selects nutzt ---
 import subprocess
