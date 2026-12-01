@@ -1,4 +1,4 @@
-<div align="center">
+ <div align="center">
 
 # 📱 LineageOS 24.0 for Google Pixel 3 XL (`crosshatch`)
 
