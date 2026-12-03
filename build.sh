@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v28 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v29 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -894,6 +894,30 @@ for src in sorted(set(re.findall(r'source path "([^"]+)" does not exist', log)))
             note(f"Verweis auf fehlende Datei {src} aus {rel(mk)} entfernt")
     if not hit:
         stop_reasons.append(f"Datei {src} fehlt, kein Verweis in Geräte-.mk gefunden")
+
+# ---------- 1c) Soong: 'module "X": depends on disabled module "Y"' -> Verweis auf Y entfernen ----------
+REF_OK = DISABLE_OK + ("frameworks/opt/net/wifi/",)
+for bpfile, mod, dep in sorted(set(re.findall(
+        r'error: ([^\s:]+\.bp):\d+:\d+: module "([^"]+)": depends on disabled module "([^"]+)"', log))):
+    if not bpfile.startswith(REF_OK) or ESSENTIAL.search(mod) or not once(f"ref:{bpfile}:{mod}:{dep}"):
+        if not bpfile.startswith(REF_OK) or ESSENTIAL.search(mod):
+            stop_reasons.append(f"{mod} ({bpfile}) hängt an abgeschaltetem {dep}")
+        continue
+    p = os.path.join(base, bpfile)
+    t = read(p)
+    b = module_block(t, mod)
+    if not b:
+        continue
+    ls, start, end = b
+    blk = t[start:end]
+    q = re.escape(dep)
+    nb = re.sub(r'^[ \t]*[A-Za-z_]+\s*:\s*\[\s*"' + q + r'"\s*\],?[ \t]*\n', "", blk, flags=re.M)  # prop: ["Y"],
+    nb = re.sub(r'^[ \t]*"' + q + r'",?[ \t]*\n', "", nb, flags=re.M)                                # "Y", in Liste
+    if nb != blk:
+        write(p, t[:start] + nb + t[end:])
+        note(f'Verweis auf abgeschaltetes {dep} aus {mod} ({bpfile}) entfernt')
+    else:
+        stop_reasons.append(f"{mod} ({bpfile}) hängt an abgeschaltetem {dep} – Verweis nicht gefunden")
 
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
