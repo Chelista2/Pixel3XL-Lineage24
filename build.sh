@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v27 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v28 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -875,6 +875,25 @@ for bpfile, mod, kind, dep, tail in pat.findall(log):
             continue
     stop_reasons.append(f"{mod} ({bpfile}) braucht {dep} – nicht automatisch lösbar"
                         + (" [essentiell]" if ESSENTIAL.search(mod) else ""))
+
+# ---------- 1b) Soong: Datei aus .mk-Variable existiert nicht mehr -> Verweis entfernen ----------
+for src in sorted(set(re.findall(r'source path "([^"]+)" does not exist', log))):
+    if os.path.exists(os.path.join(base, src)) or not once(f"src:{src}"):
+        continue
+    tail2 = "/".join(src.split("/")[-2:])
+    hit = False
+    mks = []
+    for d in ("device/google/crosshatch", "vendor/google/crosshatch", "device/google/gs-common"):
+        mks += glob.glob(os.path.join(base, d, "**/*.mk"), recursive=True)
+    for mk in mks:
+        t = read(mk); n = t
+        for tok in set(re.findall(r"[^\s\\]*" + re.escape(tail2), t)):
+            n = drop_token(n, tok)
+        if n != t:
+            write(mk, n); hit = True
+            note(f"Verweis auf fehlende Datei {src} aus {rel(mk)} entfernt")
+    if not hit:
+        stop_reasons.append(f"Datei {src} fehlt, kein Verweis in Geräte-.mk gefunden")
 
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
