@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v29 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v30 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -918,6 +918,54 @@ for bpfile, mod, dep in sorted(set(re.findall(
         note(f'Verweis auf abgeschaltetes {dep} aus {mod} ({bpfile}) entfernt')
     else:
         stop_reasons.append(f"{mod} ({bpfile}) hängt an abgeschaltetem {dep} – Verweis nicht gefunden")
+
+# ---------- 1d) Kati: nicht existierende Module in PRODUCT_PACKAGES ----------
+# Umbenennen, wo es einen Ersatz gibt; sonst (nicht essentiell) auf die Erlaubt-Liste setzen.
+RENAME = {"hwcomposer.sdm845": "hwcomposer.qcom"}
+PKG_ESSENTIAL = re.compile(r"composer|gralloc|allocator|mapper|keymaster|keymint|gatekeeper|"
+                           r"android\.hardware\.health@|health-service|bootctrl|boot_control", re.I)
+m = re.search(r"includes non-existent modules in PRODUCT_PACKAGES[^\n]*\n(?:Offending entries:\n)?((?:[^\s:][^\n]*\n)+)", log)
+if m:
+    missing = [x.strip() for x in m.group(1).splitlines()
+               if x.strip() and ":" not in x and " " not in x.strip()]
+    dev_mk = os.path.join(base, "device/google/crosshatch/device.mk")
+    mks = []
+    for d in ("device/google/crosshatch", "vendor/google/crosshatch", "device/google/gs-common"):
+        mks += glob.glob(os.path.join(base, d, "**/*.mk"), recursive=True)
+    allow = []
+    for pkg in missing:
+        if pkg in RENAME and once(f"rename:{pkg}"):
+            for mk in mks:
+                t = read(mk)
+                n = re.sub(r"(?<![\w.@-])" + re.escape(pkg) + r"(?![\w.@-])", RENAME[pkg], t)
+                if n != t:
+                    write(mk, n)
+            note(f"PRODUCT_PACKAGES: {pkg} -> {RENAME[pkg]}")
+            if pkg.startswith("hwcomposer."):
+                if not any("ro.hardware.hwcomposer" in read(f) for f in mks):
+                    open(dev_mk, "a", encoding="utf-8").write(
+                        "\n# crosshatch-24 autofix\nPRODUCT_VENDOR_PROPERTIES += ro.hardware.hwcomposer=qcom\n")
+                    note("ro.hardware.hwcomposer=qcom gesetzt (damit hwcomposer.qcom geladen wird)")
+        elif PKG_ESSENTIAL.search(pkg):
+            stop_reasons.append(f"PRODUCT_PACKAGES: essentielles Modul {pkg} existiert nicht")
+        elif once(f"allow:{pkg}"):
+            allow.append(pkg)
+        else:
+            # Erlaubt-Liste hat nicht gereicht -> Eintrag direkt aus den Geräte-.mk entfernen
+            hit = False
+            for mk in mks:
+                t = read(mk); n = drop_token(t, pkg)
+                if n != t:
+                    write(mk, n); hit = True
+            if hit and once(f"drop:{pkg}"):
+                note(f"PRODUCT_PACKAGES: {pkg} aus Geräte-.mk entfernt")
+            else:
+                stop_reasons.append(f"PRODUCT_PACKAGES: {pkg} fehlt und kommt nicht aus dem Gerätebaum")
+    if allow:
+        open(dev_mk, "a", encoding="utf-8").write(
+            "\n# crosshatch-24 autofix: fehlen in Android 17 (Bringup)\nPRODUCT_ENFORCE_PACKAGES_EXIST_ALLOW_LIST += \\\n    "
+            + " \\\n    ".join(allow) + "\n")
+        note("PRODUCT_PACKAGES übersprungen (fehlen): " + ", ".join(allow))
 
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
