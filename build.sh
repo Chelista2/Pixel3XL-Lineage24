@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v33 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v34 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -61,12 +61,19 @@ if ! git lfs version >/dev/null 2>&1; then
 fi
 git lfs version 2>/dev/null || true
 if git lfs version >/dev/null 2>&1; then
-  for p in vendor/google/crosshatch external/chromium-webview; do
-    [ -d "$p" ] || continue
-    echo "LFS pull in $p ($(git -C "$p" lfs ls-files 2>/dev/null | wc -l) LFS-Dateien) ..."
-    git -C "$p" lfs install --local >/dev/null 2>&1 || true
-    git -C "$p" lfs pull || echo "::warning::git lfs pull in $p fehlgeschlagen"
+  # Git-Repos (auch Unter-Repos wie external/chromium-webview/prebuilt/arm64) finden
+  for top in vendor/google/crosshatch external/chromium-webview; do
+    [ -d "$top" ] || continue
+    for g in $(find "$top" -maxdepth 4 \( -name .git -type d -o -name .git -type l -o -name .git -type f \) 2>/dev/null); do
+      p=$(dirname "$g")
+      n=$(git -C "$p" lfs ls-files 2>/dev/null | wc -l)
+      [ "$n" -gt 0 ] || continue
+      echo "LFS pull in $p ($n LFS-Dateien) ..."
+      git -C "$p" lfs install --local >/dev/null 2>&1 || true
+      git -C "$p" lfs pull || echo "::warning::git lfs pull in $p fehlgeschlagen"
+    done
   done
+  ls -la external/chromium-webview/prebuilt/arm64/webview.apk 2>/dev/null || true
 else
   echo "::warning::git-lfs ist nicht installiert (sudo apt install git-lfs)"
 fi
@@ -676,7 +683,7 @@ python3 - << 'EOF'
 import os, re, glob
 base = os.environ["BUILD_DIR"]
 KH = "device/google/crosshatch/sdm845/kernel-headers"
-ROOTS = ["hardware/qcom/sdm845", "vendor/qcom/opensource/data-ipa-cfg-mgr-legacy-um"]
+ROOTS = ["hardware/qcom/sdm845"]
 if not os.path.isdir(os.path.join(base, KH)):
     print("WARNUNG: " + KH + " fehlt"); raise SystemExit
 n_files = n_mod = 0
@@ -714,6 +721,47 @@ for r in ROOTS:
             open(bp, "w", encoding="utf-8").write(src); n_files += 1
 print(f"Kernel-Header: {n_mod} Module in {n_files} Dateien ergänzt (0 = schon erledigt)")
 EOF
+
+# --- Bringup: IPA (Qualcomm-Datenbeschleunigung) passt nicht zu den alten msm-4.9-Kerneln-Headern
+# (IPA_HW_v4_5, __kernel_sockaddr_storage ...) -> für den Bringup nicht mitbauen.
+if [ "${MINIMAL:-true}" = "true" ]; then
+python3 - << 'EOF'
+import os, re, glob
+base = os.environ["BUILD_DIR"]
+IPA = "vendor/qcom/opensource/data-ipa-cfg-mgr-legacy-um"
+names = set()
+for bp in glob.glob(os.path.join(base, IPA, "**/Android.bp"), recursive=True):
+    names |= set(re.findall(r'^\s*name:\s*"([^"]+)"', open(bp, encoding="utf-8", errors="ignore").read(), re.M))
+for mk in glob.glob(os.path.join(base, IPA, "**/Android.mk"), recursive=True):
+    names |= set(re.findall(r'^\s*LOCAL_MODULE\s*:?=\s*(\S+)', open(mk, encoding="utf-8", errors="ignore").read(), re.M))
+def drop_token(s, tok):
+    out = []
+    for l in s.split("\n"):
+        if not l.lstrip().startswith("#") and re.search(r"(^|\s)" + re.escape(tok) + r"(\s|\\|$)", l):
+            stripped = re.sub(r"(^|\s)" + re.escape(tok) + r"(?=\s|\\|$)", " ", l)
+            body = stripped.rstrip().rstrip("\\").strip()
+            if body == "":
+                if not l.rstrip().endswith("\\") and out and out[-1].rstrip().endswith("\\"):
+                    out[-1] = out[-1].rstrip()[:-1].rstrip()
+                continue
+            l = stripped
+        out.append(l)
+    return "\n".join(out)
+mks = []
+for d in ("device/google/crosshatch", "vendor/google/crosshatch", "device/google/gs-common"):
+    mks += glob.glob(os.path.join(base, d, "**/*.mk"), recursive=True)
+dropped = set()
+for mk in mks:
+    t = open(mk, encoding="utf-8").read(); n = t
+    for x in names:
+        n2 = drop_token(n, x)
+        if n2 != n:
+            dropped.add(x); n = n2
+    if n != t:
+        open(mk, "w", encoding="utf-8").write(n)
+print("IPA (Bringup) aus PRODUCT_PACKAGES genommen:", sorted(dropped) or "nichts (schon erledigt)")
+EOF
+fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
 if [ "${MINIMAL:-true}" = "true" ]; then
