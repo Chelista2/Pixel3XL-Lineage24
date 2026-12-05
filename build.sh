@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v41 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v42 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1283,12 +1283,13 @@ for kdir in sorted(set(glob.glob(os.path.join(base, "kernel/google/*")))):
             note(f"Kernel: fehlende Kconfig-Einbindung(en) {', '.join(ch)} in {rel(kc)} auskommentiert")
 
     # passende Makefile-Zeilen (obj-... += kernelsu/) für Ordner, die fehlen, ebenfalls raus
-    mk = os.path.join(kdir, "drivers/Makefile")
-    if os.path.isfile(mk):
+    for sub in ("drivers", "fs", "net", "sound", "security", "crypto", "lib", "drivers/staging", "drivers/misc"):
+      mk = os.path.join(kdir, sub, "Makefile")
+      if os.path.isfile(mk):
         L = read(mk).split("\n"); ch = []
         for i, l in enumerate(L):
             m = re.match(r"\s*obj-\S+\s*[+:]?=\s*([\w.-]+)/\s*$", l)
-            if m and not os.path.isdir(os.path.join(kdir, "drivers", m.group(1))):
+            if m and not os.path.isdir(os.path.join(kdir, sub, m.group(1))):
                 L[i] = "# [crosshatch-24] " + l; ch.append(m.group(1))
         if ch:
             write(mk, "\n".join(L))
@@ -1523,6 +1524,7 @@ for KV in 1 2 3; do
   if mka_quiet; then echo "::endgroup::"; BUILD_OK=true; break; fi
   echo "::endgroup::"
   echo "::group::FAILED-Stellen (Durchgang $KV)"; grep -a -A4 "^FAILED:" "$PROG" | grep -av "^PWD=\|clang++ -c\|clang -c" | head -300 || true; echo "::endgroup::"
+  echo "::group::Fehlermeldungen (Durchgang $KV)"; grep -a -B3 -A8 -E "error:|Error [0-9]|\*\*\* " "$PROG" | grep -av "^.\{600,\}" | head -150 || true; echo "::endgroup::"
   cp -f "$PROG" "$GITHUB_WORKSPACE/logs/build_durchgang_$KV.log" 2>/dev/null || true
   python3 "$BUILD_DIR/.autofix.py" "$PROG" || break
 done
