@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v40 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v41 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -799,6 +799,34 @@ if [ -f "$KDC" ] && ! grep -q "crosshatch-24 bringup kernel" "$KDC"; then
   done
   echo "OK: Kernel-defconfig: LTO/CFI/compat-vDSO aus, alte Kernel-Konfig in out/ verworfen"
 fi
+
+# Kernel-Hilfsprogramme extract-cert/sign-file: LOS 24 liefert BoringSSL (ohne OpenSSL-ENGINE) ->
+# den PKCS#11-Zweig (braucht ENGINE, wird beim Bauen nie genutzt) per #if 0 stilllegen
+python3 - << 'NOENG'
+import re, os
+for f in ("kernel/google/msm-4.9/scripts/extract-cert.c", "kernel/google/msm-4.9/scripts/sign-file.c"):
+    if not os.path.isfile(f):
+        continue
+    t = open(f).read()
+    if "crosshatch-24 no-engine" in t or "ENGINE" not in t:
+        continue
+    L = t.split("\n"); out = []; i = 0; done = 0
+    while i < len(L):
+        l = L[i]; out.append(l)
+        if '"pkcs11:", 7)' in l and l.rstrip().endswith("{"):
+            ind = re.match(r"\s*", l).group(0)
+            j = i + 1
+            while j < len(L) and not re.match(re.escape(ind) + r"\}", L[j]):
+                j += 1
+            out.append("#if 0 /* crosshatch-24 no-engine */")
+            out += L[i + 1:j]
+            out += ["#else", ind + '\tERR(1, "PKCS#11 (ENGINE) not supported in this build");', "#endif"]
+            i = j; done += 1
+            continue
+        i += 1
+    if done:
+        open(f, "w").write("\n".join(out)); print(f"OK: PKCS#11/ENGINE-Zweig in {f} stillgelegt ({done})")
+NOENG
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
 if [ "${MINIMAL:-true}" = "true" ]; then
