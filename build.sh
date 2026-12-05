@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v34 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v35 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -763,6 +763,13 @@ print("IPA (Bringup) aus PRODUCT_PACKAGES genommen:", sorted(dropped) or "nichts
 EOF
 fi
 
+# --- Host-Werkzeuge für den Kernel-Build prüfen (gcc baut die Kernel-Hilfsprogramme) ---
+MISSING_TOOLS=""
+for t in gcc make bc bison flex perl cpio; do command -v "$t" >/dev/null 2>&1 || MISSING_TOOLS="$MISSING_TOOLS $t"; done
+if [ -n "$MISSING_TOOLS" ]; then
+  echo "::error::Fehlende Host-Programme:$MISSING_TOOLS – auf dem Server einmal ausführen: sudo apt install -y build-essential bc bison flex libssl-dev libelf-dev cpio"
+fi
+
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
 if [ "${MINIMAL:-true}" = "true" ]; then
   BC=device/google/crosshatch/BoardConfig-common.mk
@@ -1173,6 +1180,29 @@ for (bpdir, mod), blk in failed_blocks():
             if once(f"kh:{bpdir}:{mod}") and add_prop_to_module(bpdir, mod, f'include_dirs: ["{KH}"],', KH):
                 note(f"Kernel-Header-Pfad zu {mod} ({bpdir}) ergänzt (für {h})")
             break
+
+# ---------- 4) SELinux: Geräte-Policy verweist auf Typen, die es in 17 nicht mehr gibt ----------
+# -> alle Zeilen mit diesem Namen in der Geräte-sepolicy auskommentieren (Bringup läuft eh permissive)
+SEPOL_DIRS = ("device/google/crosshatch/sepolicy", "device/google/gs-common")
+for f, kind, name in sorted(set(re.findall(
+        r"^(\S+?):\d+:ERROR 'unknown (type|attribute|class|role|permission)s? ([\w.]+)'", log, re.M))):
+    if not f.startswith(SEPOL_DIRS) or not once(f"sepol:{name}"):
+        if not f.startswith(SEPOL_DIRS):
+            stop_reasons.append(f"SELinux: unbekannt {kind} {name} in {f}")
+        continue
+    hits = 0
+    for d in SEPOL_DIRS:
+        for fp in glob.glob(os.path.join(base, d, "**/*"), recursive=True):
+            if not os.path.isfile(fp) or not (fp.endswith(".te") or "contexts" in os.path.basename(fp)):
+                continue
+            t = read(fp)
+            if not re.search(r"\b" + re.escape(name) + r"\b", t):
+                continue
+            n = "\n".join(("# [crosshatch-24] " + l) if (re.search(r"\b" + re.escape(name) + r"\b", l) and not l.lstrip().startswith("#")) else l
+                          for l in t.split("\n"))
+            if n != t:
+                write(fp, n); hits += 1
+    note(f"SELinux: '{name}' ({kind}) in {hits} Policy-Dateien auskommentiert")
 
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
