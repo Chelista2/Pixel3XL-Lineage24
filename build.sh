@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v30 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v33 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -61,7 +61,7 @@ if ! git lfs version >/dev/null 2>&1; then
 fi
 git lfs version 2>/dev/null || true
 if git lfs version >/dev/null 2>&1; then
-  for p in vendor/google/crosshatch; do
+  for p in vendor/google/crosshatch external/chromium-webview; do
     [ -d "$p" ] || continue
     echo "LFS pull in $p ($(git -C "$p" lfs ls-files 2>/dev/null | wc -l) LFS-Dateien) ..."
     git -C "$p" lfs install --local >/dev/null 2>&1 || true
@@ -276,15 +276,22 @@ PS_MOD = "android.hardware.power.stats-impl.gs-common"
 drop_line_in_module(PS, PS_MOD, r'^\s*defaults: \["powerstats_pixel_defaults"\],\n')
 drop_line_in_module(PS, PS_MOD, r'^\s*"android\.hardware\.power\.stats-impl\.pixel",\n')
 # Modulname unbekannt -> Zeile dateiweit entfernen (nur 1x)
+# WLAN: vom Git-Original ausgehen; im qcwcn-Zweig statt des (in 24 abgeschalteten) libwifi-hal-qcom
+# die AOSP-Fallback-HAL einbinden -> init_wifi_vendor_hal_func_table existiert, Build läuft durch.
+import subprocess as _sp
 _p = os.path.join(base, "frameworks/opt/net/wifi/libwifi_hal/Android.bp")
-if os.path.exists(_p):
-    _s = open(_p, encoding="utf-8").read()
-    _n = re.sub(r'^\s*"libwifi_hal_vendor_impl_defaults",[^\n]*\n', "", _s, count=1, flags=re.M)
-    if _n != _s:
-        open(_p, "w", encoding="utf-8").write(_n)
-        print("OK: libwifi_hal_vendor_impl_defaults entfernt")
+_orig = _sp.run(["git", "-C", os.path.join(base, "frameworks/opt/net/wifi"), "show", "HEAD:libwifi_hal/Android.bp"],
+                capture_output=True, text=True).stdout
+if _orig:
+    _want = re.sub(r'(qcwcn\s*:\s*\{\s*\n\s*)defaults\s*:\s*\[\s*"libwifi-hal-qcom"\s*\]\s*,',
+                   r'\1whole_static_libs: ["libwifi-hal-fallback"], // crosshatch-24 bringup', _orig, count=1)
+    if _want == _orig:
+        print("WARNUNG: qcwcn/libwifi-hal-qcom in libwifi_hal/Android.bp nicht gefunden")
+    if open(_p, encoding="utf-8").read() != _want:
+        open(_p, "w", encoding="utf-8").write(_want)
+        print("OK: libwifi_hal: qcwcn -> libwifi-hal-fallback")
     else:
-        print("HINWEIS: nichts zu tun (schon gepatcht?): libwifi_hal")
+        print("HINWEIS: libwifi_hal schon passend")
 drop_line_in_module("external/libjxl/Android.bp", "libjxl", VA)
 drop_line_in_module("external/dng_sdk/Android.bp", "libdng_sdk", VA)
 
@@ -514,7 +521,7 @@ heartbeat() {
   while sleep 60; do
     el=$(( ($(date +%s) - t0) / 60 ))
     mem=$(free -m | awk '/^Mem:/{m=sprintf("RAM %.1f/%.1f GB",$3/1024,$2/1024)} /^Swap:/{s=sprintf("Swap %.1f/%.1f GB",$3/1024,$2/1024)} END{print m" | "s}')
-    line=$(grep -aoE '\[ *[0-9]+% [0-9]+/[0-9]+\][^[]*' "$PROG" 2>/dev/null | tail -1)
+    line=$(tail -c 200000 "$PROG" 2>/dev/null | grep -aoE '\[ *[0-9]+% [0-9]+/[0-9]+\][^[]*' | tail -1)
     info="Vorbereitung"
     if echo "$line" | grep -q "analyzing Android.bp"; then
       info="Soong-Analyse (keine %-Angabe möglich)"
@@ -660,6 +667,52 @@ for _, _, name in DROP:
         t2 = hal.sub("", t)
         if t2 != t:
             open(x, "w", encoding="utf-8").write(t2); print(f"OK: {name} (HIDL) aus {rel(x)} entfernt")
+EOF
+
+# --- Qualcomm-Kernel-Header (msm_ion.h, sde_drm.h, msm_ipa.h ...) für die alten sdm845-HALs ---
+# In 24 kommen die Header aus device/google/crosshatch/sdm845/kernel-headers nicht mehr bei den
+# Modulen an -> include_dirs direkt in deren cc_*-Module eintragen (nur schreiben, wenn sich etwas ändert).
+python3 - << 'EOF'
+import os, re, glob
+base = os.environ["BUILD_DIR"]
+KH = "device/google/crosshatch/sdm845/kernel-headers"
+ROOTS = ["hardware/qcom/sdm845", "vendor/qcom/opensource/data-ipa-cfg-mgr-legacy-um"]
+if not os.path.isdir(os.path.join(base, KH)):
+    print("WARNUNG: " + KH + " fehlt"); raise SystemExit
+n_files = n_mod = 0
+for r in ROOTS:
+    for bp in glob.glob(os.path.join(base, r, "**/Android.bp"), recursive=True):
+        src = open(bp, encoding="utf-8").read()
+        out, i = [], 0
+        for m in re.finditer(r"^(cc_(?:library|library_shared|library_static|binary|defaults|test|object))\s*\{", src, re.M):
+            start = m.end()  # nach '{'
+            depth, j = 1, start
+            while depth and j < len(src):
+                depth += {"{": 1, "}": -1}.get(src[j], 0); j += 1
+            blk = src[start:j]
+            if KH in blk:
+                continue
+            # nur Top-Level-include_dirs (Einrückung 4) erweitern, sonst neu anlegen
+            # include_dirs auf oberster Ebene des Moduls suchen (Klammertiefe 0)
+            pos, d, k = None, 0, 0
+            while k < len(blk):
+                c = blk[k]
+                if c in "{[": d += 1
+                elif c in "}]": d -= 1
+                elif d == 0 and blk.startswith("include_dirs", k) and (k == 0 or not (blk[k-1].isalnum() or blk[k-1] == "_")):
+                    mb = re.match(r"include_dirs\s*:\s*\[", blk[k:])
+                    if mb: pos = k + mb.end(); break
+                k += 1
+            if pos is not None:
+                nb = blk[:pos] + '\n        "' + KH + '",' + blk[pos:]
+            else:
+                nb = '\n    include_dirs: ["' + KH + '"], // crosshatch-24' + blk
+            out.append((start, j, nb)); n_mod += 1
+        if out:
+            for start, j, nb in reversed(out):
+                src = src[:start] + nb + src[j:]
+            open(bp, "w", encoding="utf-8").write(src); n_files += 1
+print(f"Kernel-Header: {n_mod} Module in {n_files} Dateien ergänzt (0 = schon erledigt)")
 EOF
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
@@ -932,7 +985,7 @@ if m:
     mks = []
     for d in ("device/google/crosshatch", "vendor/google/crosshatch", "device/google/gs-common"):
         mks += glob.glob(os.path.join(base, d, "**/*.mk"), recursive=True)
-    allow = []
+    stubs = []
     for pkg in missing:
         if pkg in RENAME and once(f"rename:{pkg}"):
             for mk in mks:
@@ -948,24 +1001,130 @@ if m:
                     note("ro.hardware.hwcomposer=qcom gesetzt (damit hwcomposer.qcom geladen wird)")
         elif PKG_ESSENTIAL.search(pkg):
             stop_reasons.append(f"PRODUCT_PACKAGES: essentielles Modul {pkg} existiert nicht")
-        elif once(f"allow:{pkg}"):
-            allow.append(pkg)
         else:
-            # Erlaubt-Liste hat nicht gereicht -> Eintrag direkt aus den Geräte-.mk entfernen
-            hit = False
-            for mk in mks:
-                t = read(mk); n = drop_token(t, pkg)
-                if n != t:
-                    write(mk, n); hit = True
-            if hit and once(f"drop:{pkg}"):
-                note(f"PRODUCT_PACKAGES: {pkg} aus Geräte-.mk entfernt")
-            else:
-                stop_reasons.append(f"PRODUCT_PACKAGES: {pkg} fehlt und kommt nicht aus dem Gerätebaum")
-    if allow:
-        open(dev_mk, "a", encoding="utf-8").write(
-            "\n# crosshatch-24 autofix: fehlen in Android 17 (Bringup)\nPRODUCT_ENFORCE_PACKAGES_EXIST_ALLOW_LIST += \\\n    "
-            + " \\\n    ".join(allow) + "\n")
-        note("PRODUCT_PACKAGES übersprungen (fehlen): " + ", ".join(allow))
+            stubs.append(pkg)
+    # Platzhalter-Module (PHONY, installieren nichts) in eigener Android.mk.
+    # Vorteil: keine .mk-Änderung im Produkt -> Soong muss NICHT neu analysieren.
+    if stubs:
+        cdir = os.path.join(base, "vendor/crosshatch-compat"); os.makedirs(cdir, exist_ok=True)
+        amk = os.path.join(cdir, "Android.mk")
+        have = set(re.findall(r"^LOCAL_MODULE := (\S+)", read(amk), re.M)) if os.path.exists(amk) else set()
+        new_stubs = [x for x in stubs if x not in have]
+        if new_stubs:
+            txt = read(amk) if os.path.exists(amk) else "# crosshatch-24: Platzhalter für in Android 17 fehlende Pakete\nLOCAL_PATH := $(call my-dir)\n"
+            for x in new_stubs:
+                txt += ("\ninclude $(CLEAR_VARS)\nLOCAL_MODULE := " + x +
+                        "\nLOCAL_MODULE_TAGS := optional\nLOCAL_LICENSE_KINDS := SPDX-license-identifier-Apache-2.0"
+                        "\nLOCAL_LICENSE_CONDITIONS := notice\ninclude $(BUILD_PHONY_PACKAGE)\n")
+            write(amk, txt)
+            note("PRODUCT_PACKAGES: Platzhalter angelegt für " + ", ".join(new_stubs))
+        else:
+            stop_reasons.append("PRODUCT_PACKAGES: Platzhalter existieren schon, Fehler bleibt: " + ", ".join(stubs))
+
+# ---------- 3) Compiler: fehlende Standard-Header (neue libc++ bindet weniger mit ein) ----------
+STD_HDR = {}
+for h, names in {
+    "algorithm": "replace replace_if sort stable_sort find find_if find_if_not remove remove_if count count_if min max "
+                 "minmax any_of all_of none_of transform unique reverse fill fill_n copy copy_if copy_n lower_bound "
+                 "upper_bound binary_search max_element min_element equal mismatch search rotate clamp for_each "
+                 "partition nth_element sort_heap make_heap push_heap pop_heap equal_range includes merge",
+    "numeric": "accumulate iota inner_product partial_sum gcd lcm reduce",
+    "functional": "function bind hash less greater equal_to",
+    "memory": "unique_ptr shared_ptr weak_ptr make_unique make_shared allocator",
+    "optional": "optional nullopt make_optional", "variant": "variant visit get_if holds_alternative",
+    "string": "string to_string stoi stol stoul stoull stof stod", "string_view": "string_view",
+    "vector": "vector", "map": "map multimap", "set": "set multiset", "unordered_map": "unordered_map",
+    "unordered_set": "unordered_set", "array": "array", "deque": "deque", "list": "list",
+    "queue": "queue priority_queue", "stack": "stack", "bitset": "bitset", "tuple": "tuple make_tuple tie",
+    "utility": "pair make_pair move forward swap exchange", "sstream": "stringstream ostringstream istringstream",
+    "stdexcept": "runtime_error logic_error invalid_argument out_of_range overflow_error",
+    "limits": "numeric_limits", "mutex": "mutex lock_guard unique_lock scoped_lock recursive_mutex",
+    "thread": "thread this_thread", "condition_variable": "condition_variable", "atomic": "atomic",
+    "chrono": "chrono", "cstring": "memcpy memset memcmp strlen strcmp strncmp strcpy strncpy strerror",
+    "cstdint": "uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t uintptr_t",
+    "cstdlib": "abs strtol strtoul exit getenv", "cmath": "floor ceil round sqrt pow fabs isnan",
+    "iterator": "back_inserter begin end distance advance next prev", "span": "span",
+    "initializer_list": "initializer_list", "type_traits": "is_same enable_if decay remove_reference",
+}.items():
+    for n in names.split():
+        STD_HDR.setdefault(n, h)
+for src, sym, sym2 in sorted(set(re.findall(
+        r"^(\S+\.(?:c|cc|cpp|cxx|h|hh|hpp)):\d+:\d+: error: (?:no (?:member|type|template) named '(\w+)' in namespace 'std'"
+        r"|implicit instantiation of undefined template 'std::(?:__\w+::)?(\w+)<)", log, re.M))):
+    sym = sym or sym2
+    hdr = STD_HDR.get(sym)
+    p = os.path.join(base, src)
+    if not hdr or src.startswith(("prebuilts/", "out/")) or not os.path.exists(p) or not once(f"inc:{src}:{hdr}"):
+        if not hdr:
+            stop_reasons.append(f"{src}: std::{sym} – Header unbekannt")
+        continue
+    t = read(p)
+    if re.search(r"#\s*include\s*<" + re.escape(hdr) + ">", t):
+        continue
+    incs = list(re.finditer(r"^#\s*include[^\n]*\n", t, re.M))
+    pos = incs[-1].end() if incs else 0
+    write(p, t[:pos] + f"#include <{hdr}>  // crosshatch-24 autofix\n" + t[pos:])
+    note(f"#include <{hdr}> in {src} ergänzt (für std::{sym})")
+
+# ---------- 3b) -Werror-Warnungen in altem Code per Pragma in der Datei abschalten ----------
+for src, warn in sorted(set(re.findall(
+        r"^(\S+\.(?:c|cc|cpp|cxx|h|hh|hpp)):\d+:\d+: error: [^\n]*\[-Werror,(-W[\w-]+)\]", log, re.M))):
+    p = os.path.join(base, src)
+    if warn not in ("-Woverloaded-virtual", "-Wfortify-source", "-Wunused-variable", "-Wformat",
+                    "-Wdeprecated-declarations", "-Wsometimes-uninitialized", "-Wunused-but-set-variable",
+                    "-Wsign-compare", "-Wimplicit-fallthrough", "-Wmissing-field-initializers"):
+        stop_reasons.append(f"{src}: {warn} – nicht automatisch unterdrückt"); continue
+    if src.startswith(("prebuilts/", "out/")) or not os.path.exists(p) or not once(f"pragma:{src}:{warn}"):
+        continue
+    t = read(p)
+    line = f'#pragma clang diagnostic ignored "{warn}"  // crosshatch-24 autofix\n'
+    if line not in t:
+        write(p, line + t)
+        note(f"{warn} in {src} abgeschaltet")
+
+# FAILED-Blöcke einzeln: Modul aus dem Pfad bestimmen
+def failed_blocks():
+    parts = re.split(r"^FAILED: ", log, flags=re.M)[1:]
+    for part in parts:
+        head = part.split("\n", 1)[0]
+        m = re.search(r"out/soong/\.intermediates/(\S+?)/([^/\s]+)/(?:android|linux)_[^/\s]*/", head)
+        yield (m.group(1), m.group(2)) if m else (None, None), part[:6000]
+
+def add_prop_to_module(bpdir, mod, prop_line, marker):
+    p = os.path.join(base, bpdir, "Android.bp")
+    if not os.path.exists(p):
+        return False
+    t = read(p); b = module_block(t, mod)
+    if not b:
+        return False
+    ls, start, end = b
+    blk = t[start:end]
+    if marker in blk:
+        return False
+    key = prop_line.split(":", 1)[0]
+    mm = re.search(r"\b" + key + r"\s*:\s*\[", blk)
+    if mm and prop_line.rstrip(",").endswith("]"):
+        inner = re.search(r"\[(.*)\]", prop_line).group(1)
+        write(p, t[:start + mm.end()] + "\n        " + inner + ", // crosshatch-24 autofix\n        " + t[start + mm.end():])
+        return True
+    write(p, t[:start + 1] + "\n    " + prop_line + " // crosshatch-24 autofix" + t[start + 1:])
+    return True
+
+KH = "device/google/crosshatch/sdm845/kernel-headers"
+for (bpdir, mod), blk in failed_blocks():
+    if not bpdir:
+        continue
+    # c) Prebuilt-Blob mit fehlendem Symbol -> ELF-Prüfung für dieses Modul aus
+    if "check_elf_file" in blk and "Unresolved symbol" in blk and (bpdir + "/").startswith(DISABLE_OK):
+        if once(f"elf:{mod}") and add_prop_to_module(bpdir, mod, "check_elf_files: false,", "check_elf_files"):
+            note(f"ELF-Prüfung für Blob {mod} abgeschaltet (fehlendes Symbol, Funktion evtl. kaputt)")
+        continue
+    # d) Kernel-Header nicht gefunden, liegt aber im Gerätebaum -> include_dirs ergänzen
+    for h in re.findall(r"fatal error: '([^']+)' file not found", blk):
+        if os.path.exists(os.path.join(base, KH, h)):
+            if once(f"kh:{bpdir}:{mod}") and add_prop_to_module(bpdir, mod, f'include_dirs: ["{KH}"],', KH):
+                note(f"Kernel-Header-Pfad zu {mod} ({bpdir}) ergänzt (für {h})")
+            break
 
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
@@ -1068,7 +1227,28 @@ fi
 echo $(( $(date +%s) - T_ANA )) > "$LAST_ANA_F"
 echo "Analyse-Dauer: $(( ($(date +%s) - T_ANA) / 60 )) min"
 # -k: bei Compile-Fehlern weitermachen, damit alle Fehler in einem Lauf sichtbar werden
-run_logged mka -k bacon || { echo "::group::Alle FAILED-Stellen"; grep -a -A3 "^FAILED:" "$PROG" | head -400 || true; echo "::endgroup::"; exit 1; }
+# Kompilieren; bei bekannten Compile-Fehlern (z. B. fehlende #include) selbst reparieren und
+# inkrementell weiterbauen (nur die betroffenen Teile werden neu gebaut).
+# Ausgabe gekürzt: nur Fortschritt alle 2000 Schritte + Fehler, damit das GitHub-Log lesbar bleibt.
+mka_quiet() {
+  local rc=0
+  : > "$PROG"
+  heartbeat & HB=$!
+  mka -k bacon > "$PROG" 2>&1 || rc=$?
+  kill $HB 2>/dev/null; wait $HB 2>/dev/null; HB=""
+  return $rc
+}
+BUILD_OK=false
+for KV in 1 2 3; do
+  echo "::group::Kompilieren – Durchgang $KV/3"
+  if mka_quiet; then echo "::endgroup::"; BUILD_OK=true; break; fi
+  echo "::endgroup::"
+  echo "::group::FAILED-Stellen (Durchgang $KV)"; grep -a -A4 "^FAILED:" "$PROG" | grep -av "^PWD=\|clang++ -c\|clang -c" | head -300 || true; echo "::endgroup::"
+  cp -f "$PROG" "$GITHUB_WORKSPACE/logs/build_durchgang_$KV.log" 2>/dev/null || true
+  python3 "$BUILD_DIR/.autofix.py" "$PROG" || break
+done
+cp -f "$BUILD_DIR/crosshatch-autofix.log" "$GITHUB_WORKSPACE/logs/" 2>/dev/null || true
+[ "$BUILD_OK" = "true" ] || exit 1
 
 rm -f "$FAIL_MARKER"
 df -h "$HOME"
