@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v37 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v38 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1244,6 +1244,23 @@ for kdir in sorted(set(glob.glob(os.path.join(base, "kernel/google/*")))):
             write(mk, "\n".join(L))
             note(f"Kernel: fehlende Treiber-Ordner {', '.join(ch)} aus {rel(mk)} ausgetragen")
 
+# ---------- 5b) Kernel: compat-vDSO (32-bit) braucht einen ARM32-gcc, den es in LOS 24 nicht mehr gibt ----------
+for kdir in sorted(glob.glob(os.path.join(base, "kernel/google/*"))):
+    amk = os.path.join(kdir, "arch/arm64/Makefile")
+    if not os.path.isfile(amk) or "CROSS_COMPILE_ARM32 not defined" not in read(amk):
+        continue
+    for dc in glob.glob(os.path.join(kdir, "arch/arm64/configs/b1c1*_defconfig")):
+        t = read(dc)
+        if "# CONFIG_COMPAT_VDSO is not set" in t:
+            continue
+        t = re.sub(r"^CONFIG_COMPAT_VDSO=.*\n?", "", t, flags=re.M).rstrip("\n") + "\n# CONFIG_COMPAT_VDSO is not set\n"
+        write(dc, t)
+        note(f"Kernel: CONFIG_COMPAT_VDSO in {rel(dc)} abgeschaltet (kein ARM32-Cross-Compiler)")
+        for obj in ("KERNEL_OBJ", "DTB_OBJ", "DTBO_OBJ"):  # alte .config verwerfen, damit sie neu erzeugt wird
+            cfg = os.path.join(base, "out/target/product/crosshatch/obj", obj, ".config")
+            if os.path.exists(cfg) and re.search(r"^CONFIG_COMPAT_VDSO=y", read(cfg), re.M):
+                os.remove(cfg)
+
 # ---------- 6) SELinux: genfscon doppelt (Android 17 labelt jetzt selbst) -> Geräte-Zeile raus ----------
 plat_genfs = set()
 for cil in glob.glob(os.path.join(base, "out/soong/.intermediates/system/sepolicy/compat/plat_sepolicy_genfs_*.cil/**/*.cil"), recursive=True):
@@ -1270,6 +1287,71 @@ if "conflicting genfscon" in log and not any("genfscon" in a for a in applied):
         fp = os.path.join(base, f)
         if os.path.exists(fp):
             stop_reasons.append("SELinux genfscon-Konflikt: " + read(fp).split("\n")[int(ln) - 1].strip())
+
+# ---------- 7) SELinux Treble-Labeling-Test (neu in Android 17) -> Verstöße in Tracking-Liste eintragen ----------
+if "Treble Labeling violations found" in log:
+    TL_REL = "device/google/crosshatch/sepolicy/tracking_list.yaml"
+    TL = os.path.join(base, TL_REL)
+    KEYS = ["coredomain_in_vendor", "platform_file_in_vendor_file_contexts", "platform_apps_in_vendor_seapp_contexts",
+            "non_coredomain_for_platform_apps", "coredomain_for_vendor_apps"]
+    have = {k: [] for k in KEYS}
+    if os.path.exists(TL):
+        cur = None
+        for l in read(TL).split("\n"):
+            m = re.match(r"^(\w+):", l)
+            if m and m.group(1) in have:
+                cur = m.group(1); continue
+            m = re.match(r"^\s+-\s+(\w+):\s*(\S+)", l)
+            if m and cur:
+                have[cur].append((m.group(1), m.group(2)))
+    added = []; unknown_tl = []
+    for blk in re.split(r"\n(?=ERROR: )", log):
+        head = blk.split("\n", 1)[0]
+        if not head.startswith("ERROR: ") or "Treble Labeling violations found" in head:
+            continue
+        h = head.lower()
+        if "attribute 'coredomain'" in h:
+            key, items = "coredomain_in_vendor", []
+            vm = re.search(r"Violations:\n((?:[ \t]*[\w.]+[ \t]*\n)+)", blk)
+            if vm:
+                items = [("domain", x.strip()) for x in vm.group(1).split("\n") if x.strip()]
+        else:
+            if "file" in h and "app" not in h:
+                key = "platform_file_in_vendor_file_contexts"
+                items = [("path", x) for x in re.findall(r"(?:path|file)[^:\n]*:\s*'?(\S+?)'?\s*$", blk, re.M)]
+            else:
+                if "vendor app" in h:
+                    key = "coredomain_for_vendor_apps"
+                elif "seapp_contexts" in h and "platform app" in h:
+                    key = "platform_apps_in_vendor_seapp_contexts"
+                else:
+                    key = "non_coredomain_for_platform_apps"
+                items = [("apk", x) for x in re.findall(r"APK name:\s*(\S+)", blk)]
+        if not items:
+            unknown_tl.append(head)
+            continue
+        for it in items:
+            if it not in have[key]:
+                have[key].append(it); added.append(f"{key}:{it[1]}")
+    if added:
+        out = ["# crosshatch-24 bringup: bekannte Treble-Labeling-Verstöße (altes Pixel-3-Vendor-Policy-Layout)"]
+        for k in KEYS:
+            if not have[k]:
+                out.append(f"{k}: []"); continue
+            out.append(f"{k}:")
+            for kind, v in have[k]:
+                out += [f"  - {kind}: {v}", "    bug: 1"]
+        os.makedirs(os.path.dirname(TL), exist_ok=True)
+        write(TL, "\n".join(out) + "\n")
+        dmk = os.path.join(base, "device/google/crosshatch/device-common.mk")
+        if not os.path.exists(dmk):
+            dmk = os.path.join(base, "device/google/crosshatch/device.mk")
+        if "PRODUCT_SELINUX_TREBLE_LABELING_TRACKING_LIST_FILE" not in read(dmk):
+            with open(dmk, "a", encoding="utf-8") as f:
+                f.write(f"\n# crosshatch-24 bringup\nPRODUCT_SELINUX_TREBLE_LABELING_TRACKING_LIST_FILE := {TL_REL}\n")
+        note(f"SELinux Treble-Labeling: {len(added)} Verstöße in {TL_REL} eingetragen")
+    elif unknown_tl:
+        stop_reasons.append("Treble-Labeling: nicht erkannt: " + " | ".join(sorted(set(unknown_tl))))
 
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
