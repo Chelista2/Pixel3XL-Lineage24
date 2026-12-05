@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v36 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v37 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1212,6 +1212,65 @@ for f, kind, name in sorted(set(re.findall(
                 write(fp, n); hits += 1
     note(f"SELinux: '{name}' ({kind}) in {hits} Policy-Dateien auskommentiert")
 
+# ---------- 5) Kernel: Kconfig bindet Ordner ein, die es nicht gibt (z. B. KernelSU) ----------
+# Läuft auch ohne Log (Vorab-Check): jede 'source "x"'-Zeile, deren Datei fehlt, wird auskommentiert.
+for kdir in sorted(set(glob.glob(os.path.join(base, "kernel/google/*")))):
+    if not os.path.isfile(os.path.join(kdir, "Kconfig")):
+        continue
+    for kc in glob.glob(os.path.join(kdir, "**/Kconfig*"), recursive=True):
+        if not os.path.isfile(kc) or "/arch/" in kc and "/arch/arm64/" not in kc:
+            continue
+        t = read(kc)
+        if "source" not in t:
+            continue
+        L = t.split("\n"); ch = []
+        for i, l in enumerate(L):
+            m = re.match(r'\s*source\s+"([^"$]+)"', l)
+            if m and not os.path.exists(os.path.join(kdir, m.group(1))):
+                L[i] = "# [crosshatch-24] " + l; ch.append(m.group(1))
+        if ch:
+            write(kc, "\n".join(L))
+            note(f"Kernel: fehlende Kconfig-Einbindung(en) {', '.join(ch)} in {rel(kc)} auskommentiert")
+
+    # passende Makefile-Zeilen (obj-... += kernelsu/) für Ordner, die fehlen, ebenfalls raus
+    mk = os.path.join(kdir, "drivers/Makefile")
+    if os.path.isfile(mk):
+        L = read(mk).split("\n"); ch = []
+        for i, l in enumerate(L):
+            m = re.match(r"\s*obj-\S+\s*[+:]?=\s*([\w.-]+)/\s*$", l)
+            if m and not os.path.isdir(os.path.join(kdir, "drivers", m.group(1))):
+                L[i] = "# [crosshatch-24] " + l; ch.append(m.group(1))
+        if ch:
+            write(mk, "\n".join(L))
+            note(f"Kernel: fehlende Treiber-Ordner {', '.join(ch)} aus {rel(mk)} ausgetragen")
+
+# ---------- 6) SELinux: genfscon doppelt (Android 17 labelt jetzt selbst) -> Geräte-Zeile raus ----------
+plat_genfs = set()
+for cil in glob.glob(os.path.join(base, "out/soong/.intermediates/system/sepolicy/compat/plat_sepolicy_genfs_*.cil/**/*.cil"), recursive=True):
+    for fs, path in re.findall(r'\(genfscon\s+(\S+)\s+"?([^"\s()]+)"?', read(cil)):
+        plat_genfs.add((fs, path))
+if plat_genfs:
+    GENFS_DIRS = ("device/google", "device/qcom", "hardware/google", "hardware/qcom", "vendor/qcom", "vendor/google")
+    hits = []
+    for d in GENFS_DIRS:
+        for fp in glob.glob(os.path.join(base, d, "**/*genfs_contexts*"), recursive=True):
+            if not os.path.isfile(fp):
+                continue
+            t = read(fp); L = t.split("\n"); n = 0
+            for i, l in enumerate(L):
+                m = re.match(r"\s*genfscon\s+(\S+)\s+(\S+)", l)
+                if m and (m.group(1), m.group(2)) in plat_genfs:
+                    L[i] = "# [crosshatch-24 genfs-doppelt] " + l; n += 1
+            if n:
+                write(fp, "\n".join(L)); hits.append(f"{rel(fp)} ({n})")
+    if hits:
+        note("SELinux: genfscon-Zeilen, die Android 17 jetzt selbst setzt, auskommentiert in " + ", ".join(hits))
+if "conflicting genfscon" in log and not any("genfscon" in a for a in applied):
+    for f, ln in re.findall(r"at (\S+vendor_sepolicy\.cil):(\d+)", log):
+        fp = os.path.join(base, f)
+        if os.path.exists(fp):
+            stop_reasons.append("SELinux genfscon-Konflikt: " + read(fp).split("\n")[int(ln) - 1].strip())
+
 # ---------- 2) Kati: overriding commands ----------
 for mk, line in re.findall(r"^(\S+\.mk):(\d+): error: overriding commands for target", log, re.M):
     if not mk.startswith(DISABLE_OK) or not once(f"kati:{mk}:{line}"):
@@ -1325,6 +1384,8 @@ mka_quiet() {
   return $rc
 }
 BUILD_OK=false
+# Vorab-Check ohne Log: Kernel-Kconfig (fehlende Ordner) + doppelte genfscon-Regeln gleich vorher reparieren
+echo "::group::Vorab-Fixes"; python3 "$BUILD_DIR/.autofix.py" /dev/null || echo "nichts zu tun"; echo "::endgroup::"
 for KV in 1 2 3; do
   echo "::group::Kompilieren – Durchgang $KV/3"
   if mka_quiet; then echo "::endgroup::"; BUILD_OK=true; break; fi
