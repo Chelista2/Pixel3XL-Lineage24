@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v38 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v39 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -773,9 +773,31 @@ fi
 # --- Kernel msm-4.9: Hilfsprogramme (fixdep, dtc ...) mit clang statt gcc bauen ---
 # Alte Kernel nehmen sonst HOSTCC=gcc; LineageOS 24 gibt aber clang-Linkflags (lld, compiler-rt) mit.
 BCL=device/google/crosshatch/BoardConfigLineage.mk
-if [ -f "$BCL" ] && ! grep -q "HOSTCC=clang" "$BCL"; then
-  printf '\n# crosshatch-24: Host-Tools des 4.9-Kernels mit clang bauen\nKERNEL_CC = CC="$(CCACHE_BIN) clang" LD=ld.lld HOSTCC=clang HOSTCXX=clang++\n' >> "$BCL"
-  echo "OK: KERNEL_CC mit HOSTCC=clang in $BCL"
+# Der 4.9-Kernel kann nicht "nur clang": er braucht GNU-binutils als Cross-Tools (as, ar, objcopy ...).
+# LineageOS 24 liefert keinen gcc/binutils mehr mit -> die vom System (Ubuntu-Pakete) nehmen.
+if ! command -v aarch64-linux-gnu-as >/dev/null 2>&1 || ! command -v arm-linux-gnueabi-as >/dev/null 2>&1; then
+  echo "::error::Für den 4.9-Kernel fehlen ARM-binutils. Einmal auf dem Server ausführen: sudo apt install -y binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi"
+  exit 1
+fi
+KCC='KERNEL_CC = CC="$(CCACHE_BIN) clang" LD=ld.lld HOSTCC=clang HOSTCXX=clang++ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-'
+if [ -f "$BCL" ] && ! grep -qF "$KCC" "$BCL"; then
+  sed -i '/^KERNEL_CC = /d; /crosshatch-24: Host-Tools des 4.9-Kernels/d' "$BCL"
+  printf '\n# crosshatch-24: 4.9-Kernel mit clang + System-binutils (aarch64/arm32) bauen\n%s\n' "$KCC" >> "$BCL"
+  echo "OK: KERNEL_CC (clang + aarch64/arm32-binutils) in $BCL"
+fi
+# Bringup: Kernel-LTO/CFI aus (braucht ld.gold + LLVMgold-Plugin, frisst RAM); compat-vDSO aus
+KDC=kernel/google/msm-4.9/arch/arm64/configs/b1c1_defconfig
+if [ -f "$KDC" ] && ! grep -q "crosshatch-24 bringup kernel" "$KDC"; then
+  sed -i -E 's/^(CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG|CFI_CLANG_SHADOW|CFI_PERMISSIVE|LTO|COMPAT_VDSO))=.*/# \1 is not set/' "$KDC"
+  sed -i -E 's/^# (CONFIG_LTO_NONE) is not set/\1=y/' "$KDC"
+  grep -q "^CONFIG_LTO_NONE=y" "$KDC" || echo "CONFIG_LTO_NONE=y" >> "$KDC"
+  grep -q "COMPAT_VDSO is not set" "$KDC" || echo "# CONFIG_COMPAT_VDSO is not set" >> "$KDC"
+  echo "# crosshatch-24 bringup kernel" >> "$KDC"
+  # veraltete Kernel-Konfigs in out/ verwerfen (sonst liest das Makefile noch COMPAT_VDSO=y aus auto.conf)
+  for o in KERNEL_OBJ DTB_OBJ DTBO_OBJ; do
+    rm -rf "out/target/product/crosshatch/obj/$o/.config" "out/target/product/crosshatch/obj/$o/include/config"
+  done
+  echo "OK: Kernel-defconfig: LTO/CFI/compat-vDSO aus, alte Kernel-Konfig in out/ verworfen"
 fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
