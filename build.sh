@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v35 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v36 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -767,7 +767,15 @@ fi
 MISSING_TOOLS=""
 for t in gcc make bc bison flex perl cpio; do command -v "$t" >/dev/null 2>&1 || MISSING_TOOLS="$MISSING_TOOLS $t"; done
 if [ -n "$MISSING_TOOLS" ]; then
-  echo "::error::Fehlende Host-Programme:$MISSING_TOOLS – auf dem Server einmal ausführen: sudo apt install -y build-essential bc bison flex libssl-dev libelf-dev cpio"
+  echo "::warning::Fehlende Host-Programme:$MISSING_TOOLS – empfohlen: sudo apt install -y build-essential bc bison flex libssl-dev libelf-dev cpio"
+fi
+
+# --- Kernel msm-4.9: Hilfsprogramme (fixdep, dtc ...) mit clang statt gcc bauen ---
+# Alte Kernel nehmen sonst HOSTCC=gcc; LineageOS 24 gibt aber clang-Linkflags (lld, compiler-rt) mit.
+BCL=device/google/crosshatch/BoardConfigLineage.mk
+if [ -f "$BCL" ] && ! grep -q "HOSTCC=clang" "$BCL"; then
+  printf '\n# crosshatch-24: Host-Tools des 4.9-Kernels mit clang bauen\nKERNEL_CC = CC="$(CCACHE_BIN) clang" LD=ld.lld HOSTCC=clang HOSTCXX=clang++\n' >> "$BCL"
+  echo "OK: KERNEL_CC mit HOSTCC=clang in $BCL"
 fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
@@ -1183,7 +1191,7 @@ for (bpdir, mod), blk in failed_blocks():
 
 # ---------- 4) SELinux: Geräte-Policy verweist auf Typen, die es in 17 nicht mehr gibt ----------
 # -> alle Zeilen mit diesem Namen in der Geräte-sepolicy auskommentieren (Bringup läuft eh permissive)
-SEPOL_DIRS = ("device/google/crosshatch/sepolicy", "device/google/gs-common")
+SEPOL_DIRS = ("device/google/crosshatch/sepolicy", "device/google/gs-common", "hardware/google/pixel-sepolicy")
 for f, kind, name in sorted(set(re.findall(
         r"^(\S+?):\d+:ERROR 'unknown (type|attribute|class|role|permission)s? ([\w.]+)'", log, re.M))):
     if not f.startswith(SEPOL_DIRS) or not once(f"sepol:{name}"):
