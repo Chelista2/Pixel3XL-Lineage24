@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v39 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v40 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -779,7 +779,7 @@ if ! command -v aarch64-linux-gnu-as >/dev/null 2>&1 || ! command -v arm-linux-g
   echo "::error::Für den 4.9-Kernel fehlen ARM-binutils. Einmal auf dem Server ausführen: sudo apt install -y binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi"
   exit 1
 fi
-KCC='KERNEL_CC = CC="$(CCACHE_BIN) clang" LD=ld.lld HOSTCC=clang HOSTCXX=clang++ CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-'
+KCC='KERNEL_CC = CC="$(CCACHE_BIN) clang" LD=ld.lld HOSTCC=clang HOSTCXX=clang++ CROSS_COMPILE=/usr/bin/aarch64-linux-gnu- CROSS_COMPILE_ARM32=/usr/bin/arm-linux-gnueabi-'
 if [ -f "$BCL" ] && ! grep -qF "$KCC" "$BCL"; then
   sed -i '/^KERNEL_CC = /d; /crosshatch-24: Host-Tools des 4.9-Kernels/d' "$BCL"
   printf '\n# crosshatch-24: 4.9-Kernel mit clang + System-binutils (aarch64/arm32) bauen\n%s\n' "$KCC" >> "$BCL"
