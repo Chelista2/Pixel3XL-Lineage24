@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v42 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v43 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -827,6 +827,15 @@ for f in ("kernel/google/msm-4.9/scripts/extract-cert.c", "kernel/google/msm-4.9
     if done:
         open(f, "w").write("\n".join(out)); print(f"OK: PKCS#11/ENGINE-Zweig in {f} stillgelegt ({done})")
 NOENG
+
+# --- A/B-Postinstall: check_dynamic_partitions gibt es in A17 nicht mehr (aus PRODUCT_PACKAGES geflogen)
+#     -> Postinstall für vendor abschalten, sonst bricht der Sideload bei "Step 2/2" ab (kPostinstallRunnerError)
+for f in $(grep -rl "POSTINSTALL_PATH_vendor=bin/check_dynamic_partitions" device/google/crosshatch device/google/gs-common 2>/dev/null); do
+  if grep -q "RUN_POSTINSTALL_vendor=true" "$f"; then
+    sed -i 's/RUN_POSTINSTALL_vendor=true/RUN_POSTINSTALL_vendor=false/' "$f"
+    echo "OK: vendor-Postinstall (check_dynamic_partitions) abgeschaltet in $f"
+  fi
+done
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
 if [ "${MINIMAL:-true}" = "true" ]; then
