@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v45 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v46 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -28,6 +28,15 @@ fi
 rm -f "$FAIL_MARKER"
 
 touch "$FAIL_MARKER"
+
+# --- Reste abgebrochener Runs beenden (soong_build/ninja laufen beim Abbruch oft weiter und fressen RAM) ---
+for pat in "out/host/linux-x86/bin/soong_build" "out/soong_ui" "prebuilts/build-tools/linux-x86/bin/ninja" "out/host/linux-x86/bin/ckati"; do
+  for pid in $(pgrep -u "$(id -u)" -f "$pat" 2>/dev/null); do
+    echo "Beende alten Prozess $pid ($pat)"; kill "$pid" 2>/dev/null || true
+  done
+done
+sleep 3
+for pid in $(pgrep -u "$(id -u)" -f "out/host/linux-x86/bin/soong_build|out/soong_ui" 2>/dev/null); do kill -9 "$pid" 2>/dev/null || true; done
 
 git config --global user.name "Chelista2"
 git config --global user.email "chelista2@users.noreply.github.com"
