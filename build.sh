@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v43 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v45 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -39,7 +39,11 @@ fi
 mkdir -p .repo/local_manifests
 cp -f "$GITHUB_WORKSPACE/local_manifests/crosshatch.xml" .repo/local_manifests/crosshatch.xml
 
-repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
+if [ "${SYNC:-true}" = "false" ]; then
+  echo "::notice::repo sync übersprungen (SYNC=false) – Quellen bleiben wie beim letzten Lauf"
+else
+  repo sync -c -j8 --force-sync --no-clone-bundle --no-tags --optimized-fetch
+fi
 
 # --- Git-LFS-Dateien (Firmware-Images im Vendor-Tree) wirklich herunterladen ---
 echo "::group::Git LFS (Vendor-Firmware)"
@@ -214,7 +218,7 @@ if [ -d hardware/qcom-caf/sdm845 ]; then
   echo "Entferne hardware/qcom-caf/sdm845 (nicht für crosshatch)"
   rm -rf hardware/qcom-caf/sdm845
 fi
-if [ -s .legacy_paths ]; then
+if [ -s .legacy_paths ] && [ "${SYNC:-true}" != "false" ]; then
   repo sync -c -j8 --force-sync --no-clone-bundle --no-tags $(cat .legacy_paths)
 fi
 
@@ -836,6 +840,46 @@ for f in $(grep -rl "POSTINSTALL_PATH_vendor=bin/check_dynamic_partitions" devic
     echo "OK: vendor-Postinstall (check_dynamic_partitions) abgeschaltet in $f"
   fi
 done
+
+# --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
+#     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
+#     Schreibt dmesg + logcat + getprop nach /metadata/bootlog (Fallback /mnt/vendor/persist/bootlog).
+if [ "${MINIMAL:-true}" = "true" ]; then
+  DC=device/google/crosshatch/device-common.mk
+  # alte v44-Variante (änderte Produkt-Variablen) wieder entfernen, falls vorhanden
+  if [ -f "$DC" ] && grep -q "crosshatch-24 bootlogger" "$DC"; then
+    python3 - "$DC" << 'PYEOF'
+import sys,re
+p=sys.argv[1]; s=open(p).read()
+s=re.sub(r"\n# crosshatch-24 bootlogger \(Bringup\)\n(?:.*\n)*?    persist\.sys\.usb\.config=adb\n","\n",s)
+open(p,"w").write(s)
+PYEOF
+    echo "OK: v44-Bootlogger aus $DC entfernt"
+  fi
+  HWRC=$(grep -rhoE 'device/google/crosshatch/[^ :]+\.rc:\$\(TARGET_COPY_OUT_VENDOR\)/etc/init/hw/init\.[^ ]+\.rc' device/google/crosshatch/*.mk 2>/dev/null | head -1 | cut -d: -f1)
+  [ -z "$HWRC" ] && [ -f device/google/crosshatch/init.hardware.rc ] && HWRC=device/google/crosshatch/init.hardware.rc
+  if [ -n "$HWRC" ] && [ -f "$HWRC" ]; then
+    if ! grep -q "crosshatch-24 bootlogger" "$HWRC"; then
+      cat >> "$HWRC" << 'BLEOF'
+
+# crosshatch-24 bootlogger (Bringup)
+on early-init
+    start bootlog
+
+service bootlog /system/bin/sh -c "i=0; while [ $$i -lt 300 ]; do mountpoint -q /metadata && break; mountpoint -q /mnt/vendor/persist && break; sleep 1; i=$$((i+1)); done; D=/metadata/bootlog; mountpoint -q /metadata || D=/mnt/vendor/persist/bootlog; mkdir -p $$D || exit 0; cd $$D || exit 0; for f in dmesg logcat props; do [ -f $$f.txt ] && mv -f $$f.txt $$f.prev; done; dmesg -w > dmesg.txt 2>&1 & (n=0; while ! logcat -d -t 1 >/dev/null 2>&1 && [ $$n -lt 900 ]; do sleep 1; n=$$((n+1)); done; logcat -b all -v threadtime > logcat.txt 2>&1) & while true; do getprop > props.txt 2>&1; sync; sleep 5; done"
+    user root
+    group root system log readproc
+    capabilities SYSLOG DAC_OVERRIDE FOWNER
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+BLEOF
+      echo "OK: Bootlogger in $HWRC eingehängt"
+    fi
+  else
+    echo "::warning::Hardware-init.rc nicht gefunden – Bootlogger nicht eingebaut"
+  fi
+fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
 if [ "${MINIMAL:-true}" = "true" ]; then
