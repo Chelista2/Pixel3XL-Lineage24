@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v58 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v59 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1137,6 +1137,19 @@ BRS=system/bpf/loader/bpfloader.rs
 if [ -f "$BRS" ] && grep -qE "critical: true" "$BRS"; then
   sed -i -E 's/critical: true,/critical: false, \/\/ crosshatch-24: Kernel 4.9 ohne RINGBUF/' "$BRS"
   echo "OK: bpfloader.rs – keine critical-BPF-Objekte mehr (Bringup)"
+fi
+
+# --- v59: Vendor-BPF filterPowerSupplyEvents.o ist CRITICAL("healthd") – der 4.9-Verifier lehnt es ab
+#     ("back-edge") -> Legacy-Loader wartet 20 s, exit 121 -> reboot,bpfloader-failed. CRITICAL entfernen. ---
+for f in $(grep -rlE 'CRITICAL\("healthd"\)' hardware/interfaces/health hardware/google/pixel system/core/healthd device/google 2>/dev/null); do
+  case "$f" in *.c|*.h)
+    sed -i -E 's/^(\s*)CRITICAL\("healthd"\);/\1\/\/ CRITICAL("healthd");  \/\/ crosshatch-24: 4.9-Verifier/' "$f"
+    echo "OK: CRITICAL(healthd) entfernt in $f" ;;
+  esac
+done
+if ! grep -rqE '// CRITICAL\("healthd"\)' hardware/interfaces/health hardware/google/pixel system/core/healthd device/google 2>/dev/null; then
+  echo "::warning::filterPowerSupplyEvents: CRITICAL(healthd) nicht gefunden"
+  grep -rln "filterPowerSupplyEvents" hardware system/core device/google 2>/dev/null | head -5
 fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
