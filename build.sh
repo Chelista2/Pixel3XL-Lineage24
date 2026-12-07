@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v46 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v48 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -843,12 +843,22 @@ NOENG
 
 # --- A/B-Postinstall: check_dynamic_partitions gibt es in A17 nicht mehr (aus PRODUCT_PACKAGES geflogen)
 #     -> Postinstall für vendor abschalten, sonst bricht der Sideload bei "Step 2/2" ab (kPostinstallRunnerError)
-for f in $(grep -rl "POSTINSTALL_PATH_vendor=bin/check_dynamic_partitions" device/google/crosshatch device/google/gs-common 2>/dev/null); do
-  if grep -q "RUN_POSTINSTALL_vendor=true" "$f"; then
-    sed -i 's/RUN_POSTINSTALL_vendor=true/RUN_POSTINSTALL_vendor=false/' "$f"
-    echo "OK: vendor-Postinstall (check_dynamic_partitions) abgeschaltet in $f"
-  fi
+for f in $(grep -rlE "RUN_POSTINSTALL_vendor[[:space:]]*=[[:space:]]*true" device/google/crosshatch device/google/gs-common 2>/dev/null); do
+  sed -i -E 's/RUN_POSTINSTALL_vendor([[:space:]]*)=([[:space:]]*)true/RUN_POSTINSTALL_vendor\1=\2false/' "$f"
+  echo "OK: vendor-Postinstall abgeschaltet in $f"
 done
+
+# --- ueventd.rc: Android 17 liest nur noch /vendor/etc/ueventd.rc (nicht mehr /vendor/ueventd.rc).
+#     Ohne die Datei bekommen /dev/ion, /dev/kgsl-3d0, /dev/qseecom, /dev/citadel0 ... falsche Rechte
+#     -> Keymaster/Gatekeeper/SurfaceFlinger stürzen ab, Boot hängt beim Google-Logo. ---
+for f in $(grep -rlE ':\$\(TARGET_COPY_OUT_VENDOR\)/ueventd\.rc' device/google/crosshatch device/google/gs-common device/qcom 2>/dev/null); do
+  sed -i -E 's#:\$\(TARGET_COPY_OUT_VENDOR\)/ueventd\.rc#:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc#' "$f"
+  echo "OK: ueventd.rc nach /vendor/etc/ verlegt in $f"
+done
+if ! grep -rqE 'TARGET_COPY_OUT_VENDOR\)/etc/ueventd\.rc' device/google/crosshatch 2>/dev/null; then
+  echo "::warning::Kein ueventd.rc-Eintrag in device/google/crosshatch gefunden"
+  grep -rn "ueventd" device/google/crosshatch/*.mk 2>/dev/null | head
+fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
