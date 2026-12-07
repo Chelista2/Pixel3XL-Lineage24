@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v57 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v58 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1130,6 +1130,14 @@ if os.path.isfile(mf):
             open(mf, "w").write(s2)
             print("OK: mmd.rc – critical entfernt (Bringup)")
 PYEOF
+
+# --- v58: Plattform-bpfloader (Rust): bpfRingbufProg.bpf ist "critical" und braucht RINGBUF (ab 5.8).
+#     Auf 4.9 -> panic -> reboot,bpfloader-failed. Im Bringup nichts als critical behandeln. ---
+BRS=system/bpf/loader/bpfloader.rs
+if [ -f "$BRS" ] && grep -qE "critical: true" "$BRS"; then
+  sed -i -E 's/critical: true,/critical: false, \/\/ crosshatch-24: Kernel 4.9 ohne RINGBUF/' "$BRS"
+  echo "OK: bpfloader.rs – keine critical-BPF-Objekte mehr (Bringup)"
+fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
