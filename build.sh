@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v49 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v51 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -843,10 +843,19 @@ NOENG
 
 # --- A/B-Postinstall: check_dynamic_partitions gibt es in A17 nicht mehr (aus PRODUCT_PACKAGES geflogen)
 #     -> Postinstall für vendor abschalten, sonst bricht der Sideload bei "Step 2/2" ab (kPostinstallRunnerError)
-for f in $(grep -rlE "RUN_POSTINSTALL_vendor[[:space:]]*=[[:space:]]*true" device/google/crosshatch device/google/gs-common 2>/dev/null); do
-  sed -i -E 's/RUN_POSTINSTALL_vendor([[:space:]]*)=([[:space:]]*)true/RUN_POSTINSTALL_vendor\1=\2false/' "$f"
-  echo "OK: vendor-Postinstall abgeschaltet in $f"
-done
+# check_dynamic_partitions gibt es nicht mehr -> jede Postinstall-Partition, die es aufruft, abschalten
+python3 - << 'PYEOF'
+import re, glob
+for f in glob.glob("device/google/crosshatch/*.mk"):
+    s = open(f).read()
+    parts = set(re.findall(r"POSTINSTALL_PATH_(\w+)\s*=\s*\S*check_dynamic_partitions", s))
+    n = s
+    for p in parts:
+        n = re.sub(r"(RUN_POSTINSTALL_%s\s*=\s*)true" % p, r"\1false", n)
+    if n != s:
+        open(f, "w").write(n)
+        print("OK: Postinstall (check_dynamic_partitions) abgeschaltet für %s in %s" % (",".join(sorted(parts)), f))
+PYEOF
 
 # --- ueventd.rc: Android 17 liest nur noch /vendor/etc/ueventd.rc (nicht mehr /vendor/ueventd.rc).
 #     Ohne die Datei bekommen /dev/ion, /dev/kgsl-3d0, /dev/qseecom, /dev/citadel0 ... falsche Rechte
@@ -966,6 +975,19 @@ if os.path.isfile(ic):
     else:
         print("HINWEIS: init Legacy-Keyring schon drin")
 PYEOF
+
+# --- Gralloc: Android 17-libui verlangt mapper@4 (ab API 36), crosshatch hat nur mapper@3.0
+#     -> hwcomposer bricht mit "gralloc-mapper is missing" ab, Bootloop. Lineage-Schalter libui/legacy_gralloc setzen. ---
+BCL=device/google/crosshatch/BoardConfigLineage.mk
+[ -f "$BCL" ] || BCL=device/google/crosshatch/BoardConfig-common.mk
+if [ -f "$BCL" ] && ! grep -q "libui,legacy_gralloc" "$BCL"; then
+  if grep -rqs "soong_config_set_bool" build/make/core/*.mk; then
+    printf '\n# crosshatch-24 legacy gralloc (mapper@3.0)\n$(call soong_config_set_bool,libui,legacy_gralloc,true)\n' >> "$BCL"
+  else
+    printf '\n# crosshatch-24 legacy gralloc (mapper@3.0)\n$(call soong_config_set,libui,legacy_gralloc,true)\n' >> "$BCL"
+  fi
+  echo "OK: libui legacy_gralloc in $BCL gesetzt"
+fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
