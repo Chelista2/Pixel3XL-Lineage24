@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v51 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v57 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -989,6 +989,148 @@ if [ -f "$BCL" ] && ! grep -q "libui,legacy_gralloc" "$BCL"; then
   echo "OK: libui legacy_gralloc in $BCL gesetzt"
 fi
 
+# --- BPF auf Kernel 4.9: NetBpfLoad/netd brechen ab, wenn Android >= U und Kernel < 4.14/4.19/5.4.
+#     Nur die harten Mindestversions-Sperren entschärfen; die Programme selbst haben eigene Kernel-Grenzen. ---
+python3 - << 'PYEOF'
+import re, os
+files = ["packages/modules/Connectivity/bpf/loader/NetBpfLoad.cpp",
+         "packages/modules/Connectivity/bpf/netd/BpfHandler.cpp"]
+pat = re.compile(r"if \((isAtLeast(?:U|V|T|B|25Q\d|26Q\d)) && !isAtLeastKernelVersion\(([45]), (\d+)\)\) \{")
+for f in files:
+    if not os.path.isfile(f):
+        print("::warning::%s fehlt" % f); continue
+    s = open(f).read()
+    if "crosshatch-24 bpf" in s:
+        print("HINWEIS: %s schon gepatcht" % f); continue
+    n = 0
+    def rep(m):
+        global n
+        n += 1
+        return "if (false /* crosshatch-24 bpf */ && %s && !isAtLeastKernelVersion(%s, %s)) {" % (m.group(1), m.group(2), m.group(3))
+    s2 = pat.sub(rep, s)
+    if f.endswith("BpfHandler.cpp"):
+        # auf < 4.14 gibt es die cgroup-Programme nicht (min. 4.19) -> initPrograms ohne Anhängen beenden
+        m = re.search(r"if \(!isAtLeastKernelVersion\(4, 9\)\) \{[^}]*\}\n", s2)
+        if m:
+            s2 = s2[:m.end()] + "    if (!isAtLeastKernelVersion(4, 14)) return {};  // crosshatch-24 bpf: 4.9 ohne cgroup-bpf\n" + s2[m.end():]
+            n += 1
+        else:
+            print("::warning::BpfHandler.cpp: 4.9-Block nicht gefunden")
+    if n:
+        open(f, "w").write(s2)
+        print("OK: %s – %d Kernel-Mindestversions-Sperren entschärft" % (f, n))
+    else:
+        print("::warning::%s – keine Sperren gefunden" % f)
+PYEOF
+
+# --- v54: weitere 4.9-Fallen vorab entschärfen ---
+python3 - << 'PYEOF'
+import re, os
+# (a) vold: FS_IOC_GET_ENCRYPTION_KEY_STATUS (ab 5.4) -> bei ENOTTY "Key weg" melden
+ku = "system/vold/KeyUtil.cpp"
+if os.path.isfile(ku):
+    s = open(ku).read()
+    if "crosshatch-24 keystatus" not in s:
+        s2 = re.sub(r"ioctl\(\s*(\w+)\s*,\s*FS_IOC_GET_ENCRYPTION_KEY_STATUS\s*,\s*([&\w]+)\s*\)", r"chKeyStatus(\1, \2)", s)
+        if s2 != s:
+            helper = r"""
+// crosshatch-24 keystatus: Kernel 4.9 kennt FS_IOC_GET_ENCRYPTION_KEY_STATUS nicht
+static int chKeyStatus(int fd, struct fscrypt_get_key_status_arg* arg) {
+    int r = ioctl(fd, FS_IOC_GET_ENCRYPTION_KEY_STATUS, arg);
+    if (r == 0 || errno != ENOTTY) return r;
+    arg->status = FSCRYPT_KEY_STATUS_ABSENT;
+    arg->status_flags = 0;
+    arg->user_count = 0;
+    return 0;
+}
+"""
+            incs = list(re.finditer(r"^#include [<\"].*$", s2, re.M))
+            # Hilfsfunktion nach dem letzten #include bzw. nach dem Legacy-Keyring-Block einfügen
+            m = s2.find("}  // namespace\n", s2.find("crosshatch-24 legacy-keyring"))
+            pos = m + len("}  // namespace\n") if m > 0 else incs[-1].end()
+            s2 = s2[:pos] + helper + s2[pos:]
+            open(ku, "w").write(s2)
+            print("OK: vold – KEY_STATUS-Fallback eingebaut")
+        else:
+            print("::warning::vold: KEY_STATUS-ioctl nicht gefunden")
+# (b) BPF-Lader: LPM_TRIE (ab 4.11/4.14) und LRU_HASH (ab 4.10) auf 4.9 als HASH anlegen,
+#     sonst fehlen Maps und system_server (BpfNetMaps) wirft IllegalStateException
+lf = "packages/modules/Connectivity/bpf/loader/NetBpfLoad.cpp"
+if os.path.isfile(lf):
+    s = open(lf).read()
+    if "crosshatch-24 maptypes" not in s:
+        a = re.search(r"static bool isMapTypeSupported\(enum bpf_map_type type\) \{\n", s)
+        b = re.search(r"static enum bpf_map_type sanitizeMapType\(enum bpf_map_type type\) \{\n", s)
+        if a and b:
+            s = s[:b.end()] + ("    // crosshatch-24 maptypes\n"
+                 "    if (type == BPF_MAP_TYPE_LPM_TRIE && !isAtLeastKernelVersion(4, 14)) return BPF_MAP_TYPE_HASH;\n"
+                 "    if (type == BPF_MAP_TYPE_LRU_HASH && !isAtLeastKernelVersion(4, 10)) return BPF_MAP_TYPE_HASH;\n") + s[b.end():]
+            s = s[:a.end()] + "    if (!isAtLeastKernelVersion(4, 14)) return true;  // crosshatch-24 maptypes\n" + s[a.end():]
+            open(lf, "w").write(s)
+            print("OK: NetBpfLoad – LPM_TRIE/LRU_HASH werden auf 4.9 als HASH angelegt")
+        else:
+            print("::warning::NetBpfLoad: isMapTypeSupported/sanitizeMapType nicht gefunden")
+PYEOF
+
+# --- v55: bionic posix_spawn – close_range(CLOSE_RANGE_CLOEXEC) gibt es erst ab Kernel 5.11.
+#     Android-17-bionic beendet das Kind dann mit _exit(127). Fallback: fds einzeln auf CLOEXEC setzen. ---
+python3 - << 'PYEOF'
+import re, os
+f = "bionic/libc/bionic/spawn.cpp"
+if os.path.isfile(f):
+    s = open(f).read()
+    if "crosshatch-24 close_range" not in s:
+        pat = re.compile(r"if \(close_range\(3, ~0U, CLOSE_RANGE_CLOEXEC\)\) _exit\(127\);")
+        rep = ("if (close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)) {  // crosshatch-24 close_range: Kernel < 5.11\n"
+               "      struct rlimit ch_rl;\n"
+               "      int ch_max = 4096;\n"
+               "      if (getrlimit(RLIMIT_NOFILE, &ch_rl) == 0 && ch_rl.rlim_cur != RLIM_INFINITY) {\n"
+               "        ch_max = ch_rl.rlim_cur > 65536 ? 65536 : static_cast<int>(ch_rl.rlim_cur);\n"
+               "      }\n"
+               "      for (int ch_fd = 3; ch_fd < ch_max; ++ch_fd) {\n"
+               "        int ch_fl = fcntl(ch_fd, F_GETFD);\n"
+               "        if (ch_fl >= 0 && !(ch_fl & FD_CLOEXEC)) fcntl(ch_fd, F_SETFD, ch_fl | FD_CLOEXEC);\n"
+               "      }\n"
+               "    }")
+        s2, n = pat.subn(rep, s)
+        if n:
+            if "#include <sys/resource.h>" not in s2:
+                s2 = s2.replace("#include <spawn.h>", "#include <spawn.h>\n#include <sys/resource.h>", 1)
+            if "#include <fcntl.h>" not in s2:
+                s2 = s2.replace("#include <spawn.h>", "#include <spawn.h>\n#include <fcntl.h>", 1)
+            open(f, "w").write(s2)
+            print("OK: bionic spawn.cpp – close_range-Fallback für alte Kernel")
+        else:
+            print("HINWEIS: bionic spawn.cpp – close_range-Zeile nicht im erwarteten Format (evtl. schon mit Fallback)")
+PYEOF
+
+# --- v56: (a) BPF-Lader: RINGBUF (ab 5.8) und SK_STORAGE (ab 5.2) auf altem Kernel überspringen statt scheitern
+#          (b) mmd (neuer Speicher-Daemon) im Bringup nicht "critical" – sonst Neustart in den Bootloader ---
+python3 - << 'PYEOF'
+import re, os
+lf = "packages/modules/Connectivity/bpf/loader/NetBpfLoad.cpp"
+if os.path.isfile(lf):
+    s = open(lf).read()
+    if "crosshatch-24 ringbuf" not in s:
+        a = re.search(r"static bool isMapTypeSupported\(enum bpf_map_type type\) \{\n", s)
+        if a:
+            s = s[:a.end()] + ("    // crosshatch-24 ringbuf\n"
+                 "    if (type == BPF_MAP_TYPE_RINGBUF && !isAtLeastKernelVersion(5, 8)) return false;\n"
+                 "    if (type == BPF_MAP_TYPE_SK_STORAGE && !isAtLeastKernelVersion(5, 2)) return false;\n") + s[a.end():]
+            open(lf, "w").write(s)
+            print("OK: NetBpfLoad – RINGBUF/SK_STORAGE werden auf altem Kernel übersprungen")
+        else:
+            print("::warning::NetBpfLoad: isMapTypeSupported nicht gefunden")
+mf = "system/memory/mmd/mmd.rc"
+if os.path.isfile(mf):
+    s = open(mf).read()
+    if "crosshatch-24" not in s:
+        s2 = re.sub(r"^(\s*)critical\b.*$", r"\1# critical  # crosshatch-24 bringup: kein Neustart wenn mmd auf 4.9 abstürzt", s, flags=re.M)
+        if s2 != s:
+            open(mf, "w").write(s2)
+            print("OK: mmd.rc – critical entfernt (Bringup)")
+PYEOF
+
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
 #     Schreibt dmesg + logcat + getprop nach /metadata/bootlog (Fallback /mnt/vendor/persist/bootlog).
@@ -1027,6 +1169,25 @@ BLEOF
   else
     echo "::warning::Hardware-init.rc nicht gefunden – Bootlogger nicht eingebaut"
   fi
+fi
+
+# --- v57: Live-adb im Bringup: liegt /metadata/bootlog/adb_keys (per Recovery hingelegt), wird er nach
+#     /data/misc/adb kopiert und USB-adb eingeschaltet -> adb logcat schon während des Bootens ---
+if [ "${MINIMAL:-true}" = "true" ] && [ -n "${HWRC:-}" ] && [ -f "$HWRC" ] && ! grep -q "crosshatch-24 adbkey" "$HWRC"; then
+  cat >> "$HWRC" << 'BLEOF'
+
+# crosshatch-24 adbkey (Bringup)
+on post-fs-data
+    start bootlog_adb
+
+service bootlog_adb /system/bin/sh -c "mkdir -p /data/misc/adb; if [ -f /metadata/bootlog/adb_keys ]; then cp /metadata/bootlog/adb_keys /data/misc/adb/adb_keys; chown system:shell /data/misc/adb/adb_keys; chmod 0640 /data/misc/adb/adb_keys; fi; setprop persist.sys.usb.config adb; setprop sys.usb.config adb"
+    user root
+    group root system shell
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+BLEOF
+  echo "OK: Live-adb (adb_keys aus /metadata) in $HWRC"
 fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
