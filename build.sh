@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v48 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v49 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -859,6 +859,113 @@ if ! grep -rqE 'TARGET_COPY_OUT_VENDOR\)/etc/ueventd\.rc' device/google/crosshat
   echo "::warning::Kein ueventd.rc-Eintrag in device/google/crosshatch gefunden"
   grep -rn "ueventd" device/google/crosshatch/*.mk 2>/dev/null | head
 fi
+
+# --- FBE auf Kernel 4.9: Android 17-vold kennt nur noch FS_IOC_ADD_ENCRYPTION_KEY (ab Kernel 5.4).
+#     4.9 antwortet ENOTTY -> "enablefilecrypto_failed". Legacy-Keyring-Fallback (wie in LOS 22) wieder einbauen:
+#     init legt Session-Keyring + "fscrypt"-Keyring an, vold legt die v1-Keys dort als "logon"-Keys ab. ---
+python3 - << 'PYEOF'
+import re, os, sys
+ku = "system/vold/KeyUtil.cpp"
+if os.path.isfile(ku):
+    s = open(ku).read()
+    if "crosshatch-24 legacy-keyring" not in s:
+        n0 = len(s)
+        s = re.sub(r"ioctl\(\s*(\w+)\s*,\s*FS_IOC_ADD_ENCRYPTION_KEY\s*,\s*([&\w]+)\s*\)", r"chAddKey(\1, \2)", s)
+        s = re.sub(r"ioctl\(\s*(\w+)\s*,\s*FS_IOC_REMOVE_ENCRYPTION_KEY\s*,\s*([&\w]+)\s*\)", r"chRemoveKey(\1, \2)", s)
+        if "chAddKey(" not in s or "chRemoveKey(" not in s:
+            print("::error::KeyUtil.cpp: ioctl-Aufrufe nicht gefunden – Legacy-Keyring NICHT eingebaut"); sys.exit(0)
+        helper = r"""
+#include <errno.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+// crosshatch-24 legacy-keyring: Fallback für Kernel ohne FS_IOC_ADD_ENCRYPTION_KEY (4.9)
+namespace {
+constexpr long kChKeySpecSession = -3;
+constexpr long kChKeyctlUnlink = 9;
+constexpr long kChKeyctlSearch = 10;
+struct ch_legacy_key { __u32 mode; __u8 raw[64]; __u32 size; };
+const char* const kChPrefixes[] = {"ext4", "f2fs", "fscrypt"};
+long chKeyring() {
+    long r = syscall(__NR_keyctl, kChKeyctlSearch, kChKeySpecSession, "keyring", "fscrypt", 0L);
+    return r == -1 ? kChKeySpecSession : r;
+}
+std::string chHex(const __u8* d, size_t n) {
+    static const char* h = "0123456789abcdef";
+    std::string out;
+    for (size_t i = 0; i < n; i++) { out += h[d[i] >> 4]; out += h[d[i] & 15]; }
+    return out;
+}
+int chAddKey(int fd, void* p) {
+    auto* arg = reinterpret_cast<struct fscrypt_add_key_arg*>(p);
+    int r = ioctl(fd, FS_IOC_ADD_ENCRYPTION_KEY, arg);
+    if (r == 0 || errno != ENOTTY) return r;
+    if (arg->key_spec.type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR || arg->raw_size > 64) return r;
+    struct ch_legacy_key k;
+    memset(&k, 0, sizeof(k));
+    memcpy(k.raw, arg->raw, arg->raw_size);
+    k.size = arg->raw_size;
+    long ring = chKeyring();
+    std::string ref = chHex(arg->key_spec.u.descriptor, FSCRYPT_KEY_DESCRIPTOR_SIZE);
+    for (const char* pre : kChPrefixes) {
+        std::string name = std::string(pre) + ":" + ref;
+        if (syscall(__NR_add_key, "logon", name.c_str(), &k, sizeof(k), ring) == -1) {
+            PLOG(ERROR) << "crosshatch: add_key " << name;
+            memset(&k, 0, sizeof(k));
+            return -1;
+        }
+    }
+    memset(&k, 0, sizeof(k));
+    LOG(INFO) << "crosshatch: FBE-Key über Legacy-Keyring installiert: " << ref;
+    return 0;
+}
+int chRemoveKey(int fd, void* p) {
+    auto* arg = reinterpret_cast<struct fscrypt_remove_key_arg*>(p);
+    int r = ioctl(fd, FS_IOC_REMOVE_ENCRYPTION_KEY, arg);
+    if (r == 0 || errno != ENOTTY) return r;
+    if (arg->key_spec.type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR) return r;
+    long ring = chKeyring();
+    std::string ref = chHex(arg->key_spec.u.descriptor, FSCRYPT_KEY_DESCRIPTOR_SIZE);
+    for (const char* pre : kChPrefixes) {
+        std::string name = std::string(pre) + ":" + ref;
+        long id = syscall(__NR_keyctl, kChKeyctlSearch, ring, "logon", name.c_str(), 0L);
+        if (id != -1) syscall(__NR_keyctl, kChKeyctlUnlink, id, ring);
+    }
+    arg->removal_status_flags = 0;
+    return 0;
+}
+}  // namespace
+"""
+        incs = list(re.finditer(r"^#include [<\"].*$", s, re.M))
+        pos = incs[-1].end()
+        s = s[:pos] + "\n" + helper + s[pos:]
+        open(ku, "w").write(s)
+        print("OK: vold KeyUtil.cpp – Legacy-Keyring-Fallback eingebaut")
+    else:
+        print("HINWEIS: vold Legacy-Keyring schon drin")
+else:
+    print("::warning::system/vold/KeyUtil.cpp fehlt")
+
+ic = "system/core/init/init.cpp"
+if os.path.isfile(ic):
+    s = open(ic).read()
+    if "crosshatch-24 legacy-keyring" not in s:
+        m = re.search(r"int SecondStageMain\(int argc, char\*\* argv\)\s*\{\n", s)
+        if not m:
+            print("::error::init.cpp: SecondStageMain nicht gefunden"); sys.exit(0)
+        ins = ("    {  // crosshatch-24 legacy-keyring: Session-Keyring für FBE-Keys (Kernel 4.9)\n"
+               "        syscall(__NR_keyctl, 0L /*KEYCTL_GET_KEYRING_ID*/, -3L /*SESSION*/, 1L);\n"
+               "        syscall(__NR_add_key, \"keyring\", \"fscrypt\", nullptr, 0, -3L);\n"
+               "    }\n")
+        s = s[:m.end()] + ins + s[m.end():]
+        incs = list(re.finditer(r"^#include [<\"].*$", s, re.M))
+        pos = incs[0].start()
+        s = s[:pos] + "#include <sys/syscall.h>\n#include <unistd.h>\n" + s[pos:]
+        open(ic, "w").write(s)
+        print("OK: init.cpp – Session-Keyring + fscrypt-Keyring eingebaut")
+    else:
+        print("HINWEIS: init Legacy-Keyring schon drin")
+PYEOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
