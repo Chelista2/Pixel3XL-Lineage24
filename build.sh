@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v59 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v61 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1152,6 +1152,29 @@ if ! grep -rqE '// CRITICAL\("healthd"\)' hardware/interfaces/health hardware/go
   grep -rln "filterPowerSupplyEvents" hardware system/core device/google 2>/dev/null | head -5
 fi
 
+# --- v61: Light-HALs sind im Bringup nicht gebaut, stehen aber im VINTF-Manifest -> HIDL getService()
+#     wartet ewig ("Could not find hardware.google.light@1.0::ILight/default") -> system_server hängt,
+#     Watchdog killt ihn (Soft-Reboot-Schleife bei 90 %). Einträge aus dem Manifest nehmen. ---
+python3 - << 'PYEOF'
+import re, glob
+for f in glob.glob("device/google/crosshatch/manifest*.xml"):
+    s = open(f).read()
+    if "crosshatch-24 nolight" in s:
+        continue
+    n = 0
+    def drop(m):
+        global n
+        blk = m.group(0)
+        if re.search(r"<name>\s*(android\.hardware\.light|hardware\.google\.light)\s*</name>", blk):
+            n += 1
+            return "<!-- crosshatch-24 nolight: entfernt (Bringup) -->"
+        return blk
+    s2 = re.sub(r"<hal\b[^>]*>.*?</hal>", drop, s, flags=re.S)
+    if n:
+        open(f, "w").write(s2)
+        print("OK: %d Light-HAL-Einträge aus %s entfernt" % (n, f))
+PYEOF
+
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
 #     Schreibt dmesg + logcat + getprop nach /metadata/bootlog (Fallback /mnt/vendor/persist/bootlog).
@@ -1209,6 +1232,28 @@ service bootlog_adb /system/bin/sh -c "mkdir -p /data/misc/adb; if [ -f /metadat
     disabled
 BLEOF
   echo "OK: Live-adb (adb_keys aus /metadata) in $HWRC"
+fi
+
+# --- v60: Hintergrundbeleuchtung: HWC (uid system) darf /sys/class/backlight/*/brightness nicht öffnen
+#     ("Unable to open brightness file: [13] Permission denied") -> Bildschirm bleibt schwarz. Rechte früh setzen. ---
+if [ "${MINIMAL:-true}" = "true" ] && [ -n "${HWRC:-}" ] && [ -f "$HWRC" ] && ! grep -q "crosshatch-24 backlight" "$HWRC"; then
+  cat >> "$HWRC" << 'BLEOF'
+
+# crosshatch-24 backlight (Bringup)
+on early-init
+    start bootlog_bl
+
+on boot
+    start bootlog_bl
+
+service bootlog_bl /system/bin/sh -c "for f in /sys/class/backlight/*/brightness /sys/class/backlight/*/bl_power; do [ -e $$f ] && chown system:system $$f && chmod 0664 $$f; done; for f in /sys/class/backlight/*/brightness; do [ -e $$f ] && [ $$(cat $$f) = 0 ] && echo 200 > $$f; done"
+    user root
+    group root system
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+BLEOF
+  echo "OK: Backlight-Rechte in $HWRC"
 fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
