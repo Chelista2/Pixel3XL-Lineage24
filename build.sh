@@ -1534,6 +1534,12 @@ if new:
     t += "\n# crosshatch-24 audio: fremde Audio-Bäume (qtiaudio als String) ausblenden\n" + \
          "".join("PRODUCT_SOURCE_ROOT_DIRS += -%s\n" % r for r in new)
     open(dc, "w").write(t); print("OK: ausgeblendet: " + ", ".join(new))
+# hardware/qcom/audio vergleicht qtiaudio mit "true" (String) -> v69-Erstversion hatte _bool gesetzt -> zurück auf String
+for mkf in glob.glob("device/google/crosshatch/**/*.mk", recursive=True):
+    t = open(mkf, errors="ignore").read()
+    if "soong_config_set_bool,qtiaudio," in t:
+        open(mkf, "w").write(t.replace("soong_config_set_bool,qtiaudio,", "soong_config_set,qtiaudio,"))
+        print("OK: qtiaudio als String in " + mkf)
 # qtiaudio-Soong-Features aus den alten AUDIO_FEATURE_*-Variablen ableiten (falls der Gerätebaum sie nicht setzt)
 import os
 dev_mks = glob.glob("device/google/crosshatch/**/*.mk", recursive=True)
@@ -1551,7 +1557,7 @@ if "crosshatch-24 qtiaudio" not in b:
         if f == "feature_sound_trigger":
             on = on or re.search(r"^\s*BOARD_SUPPORTS_SOUND_TRIGGER\s*:?=\s*true", alltxt, re.M)
         if on:
-            lines.append("$(call soong_config_set_bool,qtiaudio,%s,true)" % f)
+            lines.append("$(call soong_config_set,qtiaudio,%s,true)" % f)
     open(bcl, "a").write("\n# crosshatch-24 qtiaudio\n" + "\n".join(lines) + "\n")
     print("OK: qtiaudio-Features: " + (", ".join(l.split(",")[2] for l in lines) or "keine (Standard)"))
 PYEOF
