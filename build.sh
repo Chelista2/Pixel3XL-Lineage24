@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v62 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v63 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1196,6 +1196,28 @@ if os.path.isfile(f):
             print("OK: LocalNetEventListener – ohne Ringbuffer kein abort")
         else:
             print("::warning::LocalNetEventListener.java: Stellen nicht gefunden")
+PYEOF
+
+# --- v63: Lineage-Bug: LineageNotificationLights ruft im Konstruktor schon update() auf, bevor
+#     NotificationAttentionHelper das Feld gesetzt hat -> NPE in updateLightsLocked -> system_server stirbt.
+#     Null-Guard am Anfang von updateLightsLocked + bei showLightsScreenOn(). ---
+python3 - << 'PYEOF'
+import re, os
+f = "frameworks/base/services/core/java/com/android/server/notification/NotificationAttentionHelper.java"
+if os.path.isfile(f):
+    s = open(f).read()
+    if "crosshatch-24 lights" not in s:
+        m = re.search(r"(\w+)\.showLightsScreenOn\(\)", s)
+        g = re.search(r"void updateLightsLocked\(\)\s*\{\n", s)
+        if m and g:
+            fld = m.group(1)
+            s = s[:g.end()] + "        if (%s == null) return;  // crosshatch-24 lights\n" % fld + s[g.end():]
+            s = re.sub(r"(?<![\w.])%s\.showLightsScreenOn\(\)" % re.escape(fld),
+                       "(%s != null && %s.showLightsScreenOn())" % (fld, fld), s)
+            open(f, "w").write(s)
+            print("OK: NotificationAttentionHelper – Null-Guard für %s" % fld)
+        else:
+            print("::warning::NotificationAttentionHelper: Stelle nicht gefunden")
 PYEOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
