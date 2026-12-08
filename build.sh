@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v66 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v67 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1297,6 +1297,54 @@ for f in glob.glob("system/memory/libmeminfo/*.cpp"):
         print("OK: %s – %d GPU-Speicher-Funktionen abgesichert" % (f, n)); done = True
 if not done:
     print("::warning::libmeminfo: GPU-Funktionen nicht gefunden")
+PYEOF
+
+# --- v67: zweiter Start: zygote SIGABRT in aconfig_storage FlagValueHeader::from_bytes
+#     ("range end index 4 out of range for slice of length 0") – eine Flag-Datei in /metadata/aconfig
+#     ist leer -> Rust-Panic statt Fehler. Lesefunktionen prüfen jetzt die Länge und geben Err zurück;
+#     der generierte Flag-Code nimmt dann den Standardwert. (.rs -> keine Soong-Analyse) ---
+python3 - << 'PYEOF'
+import re, subprocess
+files = subprocess.run(["grep", "-rlE", r"fn read_u(8|16|32|64)_from_bytes", "build/make/tools/aconfig",
+                        "build/tools/aconfig", "system/server_configurable_flags"],
+                       capture_output=True, text=True).stdout.split()
+files = [f for f in files if f.endswith(".rs")]
+if not files:
+    print("::warning::aconfig: read_uXX_from_bytes nicht gefunden")
+for f in files:
+    s = open(f).read()
+    if "crosshatch-24 aconfig" in s:
+        print("HINWEIS: %s schon gepatcht" % f); continue
+    # Fehler-Variante mit anyhow::Error suchen (BytesParseFail bevorzugt)
+    var = "BytesParseFail" if re.search(r"\bBytesParseFail\s*\(\s*anyhow::Error", s) else None
+    if not var:
+        m = re.search(r"\b(\w+)\s*\(\s*anyhow::Error\s*\)", s)
+        var = m.group(1) if m else None
+    if not var:
+        try:
+            lib = open(f.rsplit("/src/", 1)[0] + "/src/lib.rs").read()
+            m = re.search(r"\bBytesParseFail\s*\(\s*anyhow::Error", lib) or re.search(r"\b(\w+)\s*\(\s*anyhow::Error\s*\)", lib)
+            var = "BytesParseFail" if m and "BytesParseFail" in m.group(0) else (m.group(1) if m else None)
+        except OSError:
+            pass
+    if not var:
+        print("::warning::aconfig: keine anyhow-Fehlervariante in %s" % f); continue
+    n = 0
+    def ins(m):
+        global n
+        n += 1
+        size = int(m.group(1)) // 8
+        buf, head = m.group(2), m.group(3)
+        return m.group(0) + ('\n    if %s.len() < *%s + %d {  // crosshatch-24 aconfig: leere/kaputte Datei -> Fehler statt Panic\n'
+                             '        return Err(AconfigStorageError::%s(anyhow::anyhow!("crosshatch-24: storage file too short")));\n    }'
+                             % (buf, head, size, var))
+    s2 = re.sub(r"fn read_u(8|16|32|64)_from_bytes\s*\(\s*(\w+)\s*:\s*&\[u8\]\s*,\s*(\w+)\s*:\s*&mut usize\s*,?\s*\)"
+                r"\s*->\s*Result<[^{]*\{", ins, s)
+    if n:
+        open(f, "w").write(s2)
+        print("OK: %s – %d Lesefunktionen gegen leere Dateien abgesichert (%s)" % (f, n, var))
+    else:
+        print("::warning::aconfig: Signatur in %s unerwartet" % f)
 PYEOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
