@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v67 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v68 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1346,6 +1346,197 @@ for f in files:
     else:
         print("::warning::aconfig: Signatur in %s unerwartet" % f)
 PYEOF
+
+# --- v68 (a) WLAN ohne Hersteller-HAL: libwifi-hal-qcom ist in 24 aus, die Ersatz-HAL hat keine Funktionen
+#     ("Can not initialize the vendor function pointer table"). Android kann WLAN offiziell ohne
+#     Vendor-HAL (nur wificond + wpa_supplicant über nl80211). Dafür darf IWifi NICHT deklariert sein:
+#     vintf_fragments + init_rc der wifi-service-Module raus, <hal>android.hardware.wifi</hal> aus dem
+#     Geräte-Manifest raus. Treiber (qca_cld3) per /dev/wlan einschalten, damit wlan0 da ist. ---
+python3 - << 'PYEOF'
+import re, glob, os
+def blocks(s):
+    # liefert (start, end, name) aller Top-Level-Module
+    out = []
+    for m in re.finditer(r"^[A-Za-z_]+\s*\{", s, re.M):
+        i = m.end(); depth = 1
+        while i < len(s) and depth:
+            depth += {"{": 1, "}": -1}.get(s[i], 0); i += 1
+        blk = s[m.start():i]
+        nm = re.search(r'^\s{2,}name\s*:\s*"([^"]+)"', blk, re.M)
+        out.append((m.start(), i, nm.group(1) if nm else ""))
+    return out
+n = 0
+for bp in glob.glob("hardware/interfaces/wifi/**/Android.bp", recursive=True):
+    s = open(bp).read()
+    if "crosshatch-24 nowifihal" in s:
+        n += 1; continue
+    changed = False
+    for st, en, nm in reversed(blocks(s)):
+        if not re.match(r"android\.hardware\.wifi(-service|@1\.\d-service)", nm):
+            continue
+        blk = s[st:en]
+        nb = re.sub(r'^(\s*)(vintf_fragments|init_rc)\s*:\s*\[[^\]]*\]\s*,?[ \t]*\n',
+                    r'\1// crosshatch-24 nowifihal: \2 entfernt\n', blk, flags=re.M)
+        if nb != blk:
+            s = s[:st] + nb + s[en:]; changed = True
+            print("OK: %s – %s ohne vintf/init_rc" % (bp, nm))
+    if changed:
+        open(bp, "w").write(s); n += 1
+if not n:
+    print("::warning::WLAN: kein android.hardware.wifi-service-Modul gefunden")
+# Geräte-Manifeste: nur exakt android.hardware.wifi (NICHT supplicant/hostapd)
+for f in glob.glob("device/google/crosshatch/**/*.xml", recursive=True) + glob.glob("vendor/google/crosshatch/**/manifest*.xml", recursive=True):
+    s = open(f, errors="ignore").read()
+    if "<manifest" not in s:
+        continue
+    def drop(m):
+        return "<!-- crosshatch-24 nowifihal -->" if re.search(r"<name>\s*android\.hardware\.wifi\s*</name>", m.group(0)) else m.group(0)
+    s2 = re.sub(r"<hal\b[^>]*>.*?</hal>", drop, s, flags=re.S)
+    if s2 != s:
+        open(f, "w").write(s2); print("OK: android.hardware.wifi aus %s entfernt" % f)
+# Treiber-Steuerung aus BoardConfig lesen
+ctl, on = "/dev/wlan", "ON"
+for mk in glob.glob("device/google/crosshatch/*.mk"):
+    t = open(mk, errors="ignore").read()
+    m = re.search(r'^WIFI_DRIVER_STATE_CTRL_PARAM\s*:?=\s*"?([^"\s]+)"?', t, re.M); ctl = m.group(1) if m else ctl
+    m = re.search(r'^WIFI_DRIVER_STATE_ON\s*:?=\s*"?([^"\s]+)"?', t, re.M); on = m.group(1) if m else on
+open("/tmp/ch_wlan", "w").write("%s %s" % (ctl, on))
+print("WLAN-Treiber-Schalter: %s <- %s" % (ctl, on))
+PYEOF
+HWRC2=$(grep -rhoE 'device/google/crosshatch/[^ :]+\.rc:\$\(TARGET_COPY_OUT_VENDOR\)/etc/init/hw/init\.[^ ]+\.rc' device/google/crosshatch/*.mk 2>/dev/null | head -1 | cut -d: -f1)
+[ -z "$HWRC2" ] && [ -f device/google/crosshatch/init.hardware.rc ] && HWRC2=device/google/crosshatch/init.hardware.rc
+if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 wlanon" "$HWRC2"; then
+  read WCTL WON < /tmp/ch_wlan
+  cat >> "$HWRC2" << EOF
+
+# crosshatch-24 wlanon: ohne Vendor-HAL lädt niemand den Treiber -> selbst einschalten
+on boot
+    chown wifi wifi $WCTL
+    chmod 0660 $WCTL
+
+on property:sys.boot_completed=1
+    write $WCTL $WON
+EOF
+  echo "OK: WLAN-Treiber wird nach dem Boot eingeschaltet ($WCTL <- $WON)"
+fi
+
+# --- v68 (b) eSIM aus: ohne Googles eSIM-App nicht nutzbar -> Feature nicht melden ---
+python3 - << 'PYEOF'
+import re, glob
+def drop_token(s, pat):
+    out = []
+    for l in s.split("\n"):
+        if not l.lstrip().startswith("#") and re.search(pat, l):
+            st = re.sub(r"\S*" + pat + r"\S*", " ", l)
+            body = st.rstrip().rstrip("\\").strip()
+            if body == "":
+                if not l.rstrip().endswith("\\") and out and out[-1].rstrip().endswith("\\"):
+                    out[-1] = out[-1].rstrip()[:-1].rstrip()
+                continue
+            l = st
+        out.append(l)
+    return "\n".join(out)
+hit = 0
+for d in ("device/google/crosshatch", "device/google/gs-common", "vendor/google/crosshatch"):
+    for f in glob.glob(d + "/**/*.mk", recursive=True):
+        s = open(f, errors="ignore").read()
+        if "telephony.euicc" in s:
+            s2 = drop_token(s, r"telephony\.euicc")
+            if s2 != s:
+                open(f, "w").write(s2); hit += 1; print("OK: eSIM-Feature aus %s" % f)
+    for f in glob.glob(d + "/**/*.xml", recursive=True):
+        s = open(f, errors="ignore").read()
+        s2 = re.sub(r'[ \t]*<feature\s+name="android\.hardware\.telephony\.euicc[^"]*"\s*/>[ \t]*\n', "", s)
+        if s2 != s:
+            open(f, "w").write(s2); hit += 1; print("OK: eSIM-Feature aus %s" % f)
+if not hit:
+    print("::warning::eSIM: Feature-Quelle nicht in Geräte-Trees gefunden")
+PYEOF
+
+# --- v68 (d) Audio: der Qualcomm-Audio-HAL (audio.primary.sdm845 + Effekte) fehlt komplett im Quellbaum
+#     (hardware/qcom/audio gibt es in 24 nicht mehr) -> Auto-Fix hatte ihn aus PRODUCT_PACKAGES geworfen,
+#     Android nahm audio.primary.default (Stub, verwirft allen Ton). Quelle von LineageOS holen + wieder rein. ---
+AUD=hardware/qcom/audio
+if [ ! -f "$AUD/hal/audio_hw.c" ]; then
+  rm -rf "$AUD"
+  for BR in lineage-24.0 lineage-23.2 lineage-23.1 lineage-23.0 lineage-22.2 lineage-22.1; do
+    if git ls-remote --exit-code --heads https://github.com/LineageOS/android_hardware_qcom_audio "$BR" >/dev/null 2>&1; then
+      git clone -q --depth 1 -b "$BR" https://github.com/LineageOS/android_hardware_qcom_audio "$AUD" && echo "OK: $AUD von LineageOS ($BR) geholt" && break
+    fi
+  done
+fi
+if [ -f "$AUD/hal/audio_hw.c" ]; then
+  python3 - << 'PYEOF'
+import glob, re
+# Lineage-Weiche "project-path-for qcom-audio" greift bei Pixel-Geräten nicht -> Baum würde still übersprungen
+for mkf in glob.glob("hardware/qcom/audio/Android.mk") + glob.glob("hardware/qcom/audio/*/Android.mk"):
+    t = open(mkf).read()
+    t2 = re.sub(r"^ifeq\s*\(\$\(call my-dir\),\s*\$\(call project-path-for,\s*qcom-audio\)\)",
+                "ifeq (true,true) # crosshatch-24 audio", t, flags=re.M)
+    if t2 != t:
+        open(mkf, "w").write(t2); print("OK: project-path-for-Weiche in " + mkf + " entschärft")
+for bp in glob.glob("hardware/qcom/audio/**/Android.bp", recursive=True):
+    t = open(bp).read()
+    if "project-path-for" in t or "qcom-audio" in t:
+        print("HINWEIS: " + bp + " erwähnt qcom-audio-Pfad")
+mk = "device/google/crosshatch/device-common.mk"
+s = open(mk).read()
+if "crosshatch-24 audio" not in s:
+    s += ("\n# crosshatch-24 audio: Qualcomm-Audio-HAL + Effekte wieder rein\n"
+          "PRODUCT_PACKAGES += \\\n    audio.primary.sdm845 \\\n    libqcompostprocbundle \\\n"
+          "    libqcomvisualizer \\\n    libqcomvoiceprocessing \\\n    libvolumelistener\n")
+    open(mk, "w").write(s); print("OK: Audio-Pakete in " + mk)
+PYEOF
+else
+  echo "::warning::Audio-HAL-Quelle konnte nicht geholt werden – Ton bleibt stumm"
+fi
+
+# --- v68 (e) Flüssiger: (1) SELinux-permissive erzeugt tausende avc-Meldungen pro Minute -> logd/auditd
+#     fressen CPU: auditd-Mitschnitt in logd aus. (2) HWUI mit OpenGL statt Vulkan (alter Adreno-630-
+#     Vulkan-Treiber aus Android 12 ruckelt unter 17). (3) Kamera-Provider, der alle 5 s abstürzt,
+#     nach dem Boot anhalten statt endlos neu starten (bis die Kamera repariert ist). ---
+python3 - << 'PYEOF'
+mk = "device/google/crosshatch/device-common.mk"
+s = open(mk).read()
+if "crosshatch-24 perf" not in s:
+    s += ("\n# crosshatch-24 perf\nPRODUCT_VENDOR_PROPERTIES += \\\n    ro.logd.auditd=false \\\n"
+          "    debug.hwui.renderer=skiagl\n")
+    open(mk, "w").write(s); print("OK: Performance-Props in " + mk)
+PYEOF
+if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 camwatch" "$HWRC2"; then
+  cat >> "$HWRC2" << 'EOF'
+
+# crosshatch-24 camwatch: Kamera-Provider stoppen, wenn er nach dem Boot ständig abstürzt
+on property:sys.boot_completed=1
+    start camwatch
+
+service camwatch /system/bin/sh -c "sleep 60; a=$$(pidof android.hardware.camera.provider@2.4-service_64 android.hardware.camera.provider@2.4-service 2>/dev/null); sleep 30; b=$$(pidof android.hardware.camera.provider@2.4-service_64 android.hardware.camera.provider@2.4-service 2>/dev/null); [ x$$a = x$$b ] || setprop ctl.stop vendor.camera-provider-2-4"
+    user root
+    group root system
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+EOF
+  echo "OK: Kamera-Absturzschleife wird nach dem Boot gestoppt"
+fi
+
+# --- v68 (c) Bootlogger nur noch bis 2 min nach dem Boot (spart CPU/Schreibzugriffe im Alltag) ---
+if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 bootlogstop" "$HWRC2"; then
+  cat >> "$HWRC2" << 'EOF'
+
+# crosshatch-24 bootlogstop
+on property:sys.boot_completed=1
+    start bootlog_stop
+
+service bootlog_stop /system/bin/sh -c "sleep 120; setprop ctl.stop bootlog"
+    user root
+    group root system
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+EOF
+  echo "OK: Bootlogger stoppt 2 min nach dem Boot"
+fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
