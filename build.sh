@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v68 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v69 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1315,29 +1315,29 @@ for f in files:
     s = open(f).read()
     if "crosshatch-24 aconfig" in s:
         print("HINWEIS: %s schon gepatcht" % f); continue
-    # Fehler-Variante mit anyhow::Error suchen (BytesParseFail bevorzugt)
-    var = "BytesParseFail" if re.search(r"\bBytesParseFail\s*\(\s*anyhow::Error", s) else None
-    if not var:
-        m = re.search(r"\b(\w+)\s*\(\s*anyhow::Error\s*\)", s)
-        var = m.group(1) if m else None
-    if not var:
-        try:
-            lib = open(f.rsplit("/src/", 1)[0] + "/src/lib.rs").read()
-            m = re.search(r"\bBytesParseFail\s*\(\s*anyhow::Error", lib) or re.search(r"\b(\w+)\s*\(\s*anyhow::Error\s*\)", lib)
-            var = "BytesParseFail" if m and "BytesParseFail" in m.group(0) else (m.group(1) if m else None)
-        except OSError:
-            pass
-    if not var:
-        print("::warning::aconfig: keine anyhow-Fehlervariante in %s" % f); continue
+    # Fehler-Variante mit anyhow::Error im ganzen Crate suchen (BytesParseFail bevorzugt).
+    # Gibt es keine, liefern die Lesefunktionen bei zu kurzer Datei 0 – der Aufrufer prüft danach
+    # Offsets gegen file_size (=0) und gibt dann selbst einen Fehler zurück -> Standardwert statt Panic.
+    import glob as _g
+    crate = f.rsplit("/src/", 1)[0]
+    alltxt = "".join(open(x, errors="ignore").read() for x in _g.glob(crate + "/src/**/*.rs", recursive=True))
+    m = re.search(r"enum\s+AconfigStorageError\s*\{(.*?)\n\}", alltxt, re.S)
+    body = m.group(1) if m else ""
+    vars_ = re.findall(r"\b([A-Z]\w+)\s*\(\s*(?:#\[\w+\]\s*)?(?:anyhow::)?Error\s*\)", body)
+    var = "BytesParseFail" if "BytesParseFail" in vars_ else (vars_[0] if vars_ else None)
+    if var:
+        ret = 'return Err(AconfigStorageError::%s(anyhow::anyhow!("crosshatch-24: storage file too short")));' % var
+    else:
+        ret = "return Ok(0);"
+    print("aconfig: %s -> %s" % (f, var or "Ok(0)-Fallback"))
     n = 0
     def ins(m):
         global n
         n += 1
         size = int(m.group(1)) // 8
         buf, head = m.group(2), m.group(3)
-        return m.group(0) + ('\n    if %s.len() < *%s + %d {  // crosshatch-24 aconfig: leere/kaputte Datei -> Fehler statt Panic\n'
-                             '        return Err(AconfigStorageError::%s(anyhow::anyhow!("crosshatch-24: storage file too short")));\n    }'
-                             % (buf, head, size, var))
+        return m.group(0) + ('\n    if %s.len() < *%s + %d {  // crosshatch-24 aconfig: leere/kaputte Datei -> kein Panic\n'
+                             '        %s\n    }' % (buf, head, size, ret))
     s2 = re.sub(r"fn read_u(8|16|32|64)_from_bytes\s*\(\s*(\w+)\s*:\s*&\[u8\]\s*,\s*(\w+)\s*:\s*&mut usize\s*,?\s*\)"
                 r"\s*->\s*Result<[^{]*\{", ins, s)
     if n:
@@ -1400,13 +1400,13 @@ for mk in glob.glob("device/google/crosshatch/*.mk"):
     t = open(mk, errors="ignore").read()
     m = re.search(r'^WIFI_DRIVER_STATE_CTRL_PARAM\s*:?=\s*"?([^"\s]+)"?', t, re.M); ctl = m.group(1) if m else ctl
     m = re.search(r'^WIFI_DRIVER_STATE_ON\s*:?=\s*"?([^"\s]+)"?', t, re.M); on = m.group(1) if m else on
-open("/tmp/ch_wlan", "w").write("%s %s" % (ctl, on))
+open("/tmp/ch_wlan", "w").write("%s %s\n" % (ctl, on))
 print("WLAN-Treiber-Schalter: %s <- %s" % (ctl, on))
 PYEOF
-HWRC2=$(grep -rhoE 'device/google/crosshatch/[^ :]+\.rc:\$\(TARGET_COPY_OUT_VENDOR\)/etc/init/hw/init\.[^ ]+\.rc' device/google/crosshatch/*.mk 2>/dev/null | head -1 | cut -d: -f1)
+HWRC2=$(grep -rhoE 'device/google/crosshatch/[^ :]+\.rc:\$\(TARGET_COPY_OUT_VENDOR\)/etc/init/hw/init\.[^ ]+\.rc' device/google/crosshatch/*.mk 2>/dev/null | head -1 | cut -d: -f1) || true
 [ -z "$HWRC2" ] && [ -f device/google/crosshatch/init.hardware.rc ] && HWRC2=device/google/crosshatch/init.hardware.rc
 if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 wlanon" "$HWRC2"; then
-  read WCTL WON < /tmp/ch_wlan
+  read WCTL WON < /tmp/ch_wlan || true
   cat >> "$HWRC2" << EOF
 
 # crosshatch-24 wlanon: ohne Vendor-HAL lädt niemand den Treiber -> selbst einschalten
@@ -1467,7 +1467,7 @@ if [ ! -f "$AUD/hal/audio_hw.c" ]; then
 fi
 if [ -f "$AUD/hal/audio_hw.c" ]; then
   python3 - << 'PYEOF'
-import glob, re
+import glob, re, os
 # Lineage-Weiche "project-path-for qcom-audio" greift bei Pixel-Geräten nicht -> Baum würde still übersprungen
 for mkf in glob.glob("hardware/qcom/audio/Android.mk") + glob.glob("hardware/qcom/audio/*/Android.mk"):
     t = open(mkf).read()
@@ -1483,9 +1483,59 @@ mk = "device/google/crosshatch/device-common.mk"
 s = open(mk).read()
 if "crosshatch-24 audio" not in s:
     s += ("\n# crosshatch-24 audio: Qualcomm-Audio-HAL + Effekte wieder rein\n"
+          "PRODUCT_SOONG_NAMESPACES += hardware/qcom/audio\n"
           "PRODUCT_PACKAGES += \\\n    audio.primary.sdm845 \\\n    libqcompostprocbundle \\\n"
-          "    libqcomvisualizer \\\n    libqcomvoiceprocessing \\\n    libvolumelistener\n")
-    open(mk, "w").write(s); print("OK: Audio-Pakete in " + mk)
+          "    libqcomvisualizer \\\n    libqcomvoiceprocessing \\\n    libvolumelistener \\\n    libmalistener\n")
+    open(mk, "w").write(s); print("OK: Audio-Pakete + Namespace in " + mk)
+# qti_kernel_headers: liegt (falls vorhanden) in einem anderen Soong-Namespace -> importieren;
+# gibt es das Modul nicht, Header direkt über include_dirs einbinden.
+import subprocess
+hit = subprocess.run(["grep", "-rlE", r'name:\s*"qti_kernel_headers"', "device/google/crosshatch", "hardware/qcom",
+                      "hardware/qcom-caf", "vendor/qcom", "--include=Android.bp"], capture_output=True, text=True).stdout.split()
+hit = [h for h in hit if not h.startswith("hardware/qcom/audio/")]
+nsroot = None
+if hit:
+    d = os.path.dirname(hit[0])
+    while d and d != ".":
+        p = os.path.join(d, "Android.bp")
+        if os.path.exists(p) and re.search(r"^soong_namespace\s*\{", open(p).read(), re.M):
+            nsroot = d; break
+        d = os.path.dirname(d)
+rootbp = "hardware/qcom/audio/Android.bp"
+rb = open(rootbp).read()
+if hit and nsroot and nsroot not in rb:
+    rb = re.sub(r"soong_namespace\s*\{\s*\}", 'soong_namespace {\n    imports: ["%s"],\n}' % nsroot, rb, count=1)
+    open(rootbp, "w").write(rb); print("OK: qti_kernel_headers via Namespace " + nsroot)
+elif not hit:
+    KH = "device/google/crosshatch/sdm845/kernel-headers"
+    for bp in glob.glob("hardware/qcom/audio/**/Android.bp", recursive=True):
+        t = open(bp).read()
+        if '"qti_kernel_headers"' in t:
+            t = re.sub(r'^\s*"qti_kernel_headers",?[ \t]*\n', "", t, flags=re.M)
+            t = re.sub(r"(include_dirs\s*:\s*\[)", r'\1\n        "%s",' % KH, t, count=1)
+            open(bp, "w").write(t); print("OK: %s – Kernel-Header direkt (%s)" % (bp, KH))
+else:
+    print("HINWEIS: qti_kernel_headers ohne eigenen Namespace gefunden: " + hit[0])
+# qtiaudio-Soong-Features aus den alten AUDIO_FEATURE_*-Variablen ableiten (falls der Gerätebaum sie nicht setzt)
+import os
+dev_mks = glob.glob("device/google/crosshatch/**/*.mk", recursive=True)
+alltxt = "".join(open(x, errors="ignore").read() for x in dev_mks)
+feats = sorted(set(re.findall(r'soong_config_variable\("qtiaudio",\s*"(\w+)"\)', open("hardware/qcom/audio/hal/Android.bp").read())))
+bcl = "device/google/crosshatch/BoardConfigLineage.mk"
+b = open(bcl).read() if os.path.exists(bcl) else ""
+if "crosshatch-24 qtiaudio" not in b:
+    lines = []
+    for f in feats:
+        if re.search(r"qtiaudio\s*,\s*%s\b" % f, alltxt):
+            continue
+        up = f[len("feature_"):].upper() if f.startswith("feature_") else f.upper()
+        on = re.search(r"^\s*AUDIO_FEATURE_(?:ENABLED_)?%s\s*:?=\s*true" % up, alltxt, re.M)
+        if f == "feature_sound_trigger":
+            on = on or re.search(r"^\s*BOARD_SUPPORTS_SOUND_TRIGGER\s*:?=\s*true", alltxt, re.M)
+        if on:
+            lines.append("$(call soong_config_set_bool,qtiaudio,%s,true)" % f)
+    open(bcl, "a").write("\n# crosshatch-24 qtiaudio\n" + "\n".join(lines) + "\n")
+    print("OK: qtiaudio-Features: " + (", ".join(l.split(",")[2] for l in lines) or "keine (Standard)"))
 PYEOF
 else
   echo "::warning::Audio-HAL-Quelle konnte nicht geholt werden – Ton bleibt stumm"
@@ -1553,7 +1603,7 @@ open(p,"w").write(s)
 PYEOF
     echo "OK: v44-Bootlogger aus $DC entfernt"
   fi
-  HWRC=$(grep -rhoE 'device/google/crosshatch/[^ :]+\.rc:\$\(TARGET_COPY_OUT_VENDOR\)/etc/init/hw/init\.[^ ]+\.rc' device/google/crosshatch/*.mk 2>/dev/null | head -1 | cut -d: -f1)
+  HWRC=$(grep -rhoE 'device/google/crosshatch/[^ :]+\.rc:\$\(TARGET_COPY_OUT_VENDOR\)/etc/init/hw/init\.[^ ]+\.rc' device/google/crosshatch/*.mk 2>/dev/null | head -1 | cut -d: -f1) || true
   [ -z "$HWRC" ] && [ -f device/google/crosshatch/init.hardware.rc ] && HWRC=device/google/crosshatch/init.hardware.rc
   if [ -n "$HWRC" ] && [ -f "$HWRC" ]; then
     if ! grep -q "crosshatch-24 bootlogger" "$HWRC"; then
