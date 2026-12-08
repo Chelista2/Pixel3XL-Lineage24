@@ -1516,6 +1516,24 @@ elif not hit:
             open(bp, "w").write(t); print("OK: %s – Kernel-Header direkt (%s)" % (bp, KH))
 else:
     print("HINWEIS: qti_kernel_headers ohne eigenen Namespace gefunden: " + hit[0])
+# Andere (CAF-)Audio-Bäume lesen dieselben qtiaudio-Variablen, aber als String -> Typkonflikt
+# ("Expected all branches ... to have type bool, found string"). Die brauchen wir nicht -> aus dem Quellbaum ausblenden.
+others = subprocess.run(["grep", "-rlE", r'soong_config_variable\("qtiaudio"', "hardware", "vendor", "device",
+                         "--include=Android.bp"], capture_output=True, text=True).stdout.split()
+roots = set()
+for o in others:
+    if o.startswith("hardware/qcom/audio/"):
+        continue
+    parts = o.split("/")
+    i = max(k for k, p in enumerate(parts) if p.startswith("audio")) if any(p.startswith("audio") for p in parts[:-1]) else len(parts) - 2
+    roots.add("/".join(parts[:i + 1]))
+dc = "device/google/crosshatch/device-common.mk"
+t = open(dc).read()
+new = [r for r in sorted(roots) if ("-" + r) not in t]
+if new:
+    t += "\n# crosshatch-24 audio: fremde Audio-Bäume (qtiaudio als String) ausblenden\n" + \
+         "".join("PRODUCT_SOURCE_ROOT_DIRS += -%s\n" % r for r in new)
+    open(dc, "w").write(t); print("OK: ausgeblendet: " + ", ".join(new))
 # qtiaudio-Soong-Features aus den alten AUDIO_FEATURE_*-Variablen ableiten (falls der Gerätebaum sie nicht setzt)
 import os
 dev_mks = glob.glob("device/google/crosshatch/**/*.mk", recursive=True)
