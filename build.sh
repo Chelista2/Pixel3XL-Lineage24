@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v61 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v62 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1175,6 +1175,29 @@ for f in glob.glob("device/google/crosshatch/manifest*.xml"):
         print("OK: %d Light-HAL-Einträge aus %s entfernt" % (n, f))
 PYEOF
 
+# --- v62: ConnectivityService -> LocalNetEventListener öffnet den BPF-Ringbuffer (ab Kernel 5.8).
+#     Auf 4.9 fehlt er -> native abort() -> system_server stirbt -> "zygote exited 4 times" -> Neustart.
+#     Java: ohne Ringbuffer kein FD holen und den Listener nicht starten. ---
+python3 - << 'PYEOF'
+import os
+f = "packages/modules/Connectivity/service/src/com/android/server/connectivity/LocalNetEventListener.java"
+if os.path.isfile(f):
+    s = open(f).read()
+    if "crosshatch-24 ringbuf" not in s:
+        a = "            return nativeGetLocalNetAccessRingbufFd();"
+        b = ("        if (mStarted) {\n            return;\n        }\n")
+        if a in s and b in s:
+            s = s.replace(a, "            // crosshatch-24 ringbuf: Kernel < 5.8 hat keinen BPF-Ringbuffer\n"
+                             "            if (!new java.io.File(\"/sys/fs/bpf/netd_shared/map_netd_local_net_note_op_ringbuf\").exists()) {\n"
+                             "                return null;\n            }\n" + a, 1)
+            s = s.replace(b, b + "        if (mRingbufFd == null) {  // crosshatch-24 ringbuf\n"
+                                 "            mStarted = true;\n            return;\n        }\n", 1)
+            open(f, "w").write(s)
+            print("OK: LocalNetEventListener – ohne Ringbuffer kein abort")
+        else:
+            print("::warning::LocalNetEventListener.java: Stellen nicht gefunden")
+PYEOF
+
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
 #     Schreibt dmesg + logcat + getprop nach /metadata/bootlog (Fallback /mnt/vendor/persist/bootlog).
@@ -1254,6 +1277,12 @@ service bootlog_bl /system/bin/sh -c "for f in /sys/class/backlight/*/brightness
     disabled
 BLEOF
   echo "OK: Backlight-Rechte in $HWRC"
+fi
+
+# --- v62b: Bootlogs auch im laufenden System per adb lesbar machen ---
+if [ -n "${HWRC:-}" ] && [ -f "$HWRC" ] && ! grep -q 'chmod 0644 $$D/' "$HWRC"; then
+  sed -i 's#getprop > props.txt 2>&1; sync;#getprop > props.txt 2>\&1; chmod 0755 $$D; chmod 0644 $$D/*; sync;#' "$HWRC"
+  grep -q 'chmod 0644 $$D/' "$HWRC" && echo "OK: Bootlogs lesbar (0644)"
 fi
 
 # --- Bringup: SELinux permissive (nur für ersten Boot; später wieder raus) ---
