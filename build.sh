@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v63 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v65 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1218,6 +1218,60 @@ if os.path.isfile(f):
             print("OK: NotificationAttentionHelper – Null-Guard für %s" % fld)
         else:
             print("::warning::NotificationAttentionHelper: Stelle nicht gefunden")
+PYEOF
+
+# --- v64: ConnectivityService.systemReady -> BpfEventPoller.nativeInitLoopbackEventConsumer() öffnet den
+#     Loopback-Ringbuffer (ab Kernel 5.8) -> native abort() -> system_server stirbt bei systemReady.
+#     Nur starten, wenn der Ringbuffer wirklich existiert. ---
+python3 - << 'PYEOF'
+import os
+f = "packages/modules/Connectivity/service/src/com/android/server/ConnectivityService.java"
+if os.path.isfile(f):
+    s = open(f).read()
+    if "crosshatch-24 loopback" not in s:
+        a = "if (mBpfNetMaps.isLoopbackAccessMetricsEnabled()) {"
+        if a in s:
+            s = s.replace(a, "if (mBpfNetMaps.isLoopbackAccessMetricsEnabled()\n"
+                             "                && new java.io.File(\"/sys/fs/bpf/netd_shared/map_netd_loopback_access_ringbuf\").exists()) {  // crosshatch-24 loopback", 1)
+            open(f, "w").write(s)
+            print("OK: ConnectivityService – Loopback-Ringbuffer nur wenn vorhanden")
+        else:
+            print("::warning::ConnectivityService: isLoopbackAccessMetricsEnabled-Stelle nicht gefunden")
+PYEOF
+
+# --- v65 (auf Nummer sicher):
+#  (a) weitere im Bringup NICHT gebaute HALs aus dem VINTF-Manifest nehmen (sonst wartet getService() ewig
+#      wie beim Licht): LiveDisplay (Lineage), Tethering-Offload (gehört zu IPA, das im Bringup fehlt)
+#  (b) zygote nicht mehr "critical": stirbt system_server, startet er neu statt das ganze Handy zu rebooten
+#      -> adb bleibt erreichbar, Fehler lassen sich live ansehen ---
+python3 - << 'PYEOF'
+import re, glob
+NAMES = ["vendor.lineage.livedisplay", "android.hardware.tetheroffload.config", "android.hardware.tetheroffload.control"]
+for f in glob.glob("device/google/crosshatch/**/*.xml", recursive=True):
+    s = open(f, encoding="utf-8", errors="ignore").read()
+    if "<manifest" not in s:
+        continue
+    n = 0
+    def drop(m):
+        global n
+        blk = m.group(0)
+        for nm in NAMES:
+            if re.search(r"<name>\s*%s\s*</name>" % re.escape(nm), blk):
+                n += 1
+                return "<!-- crosshatch-24 nohal %s: entfernt (Bringup) -->" % nm
+        return blk
+    s2 = re.sub(r"<hal\b[^>]*>.*?</hal>", drop, s, flags=re.S)
+    if n:
+        open(f, "w", encoding="utf-8").write(s2)
+        print("OK: %d HAL-Einträge (LiveDisplay/Offload) aus %s entfernt" % (n, f))
+for f in glob.glob("system/core/rootdir/init.zygote*.rc"):
+    s = open(f).read()
+    if "crosshatch-24" in s:
+        continue
+    s2 = re.sub(r"^(\s*)(critical window=.*)$", r"\1# \2  # crosshatch-24 bringup", s, flags=re.M)
+    if s2 != s:
+        open(f, "w").write(s2)
+        print("OK: zygote nicht mehr critical in " + f)
 PYEOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
