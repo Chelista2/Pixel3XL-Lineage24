@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v65 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v66 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1272,6 +1272,31 @@ for f in glob.glob("system/core/rootdir/init.zygote*.rc"):
     if s2 != s:
         open(f, "w").write(s2)
         print("OK: zygote nicht mehr critical in " + f)
+PYEOF
+
+# --- v66: libmeminfo liest den GPU-Speicher aus der BPF-Map gpuMem (gpuMem.o lädt auf 4.9 nicht) ->
+#     BpfMapRO::abortOnMismatch -> system_server SIGABRT (alle ~5 s, nach "Safe mode"). Ohne Map: false zurück. ---
+python3 - << 'PYEOF'
+import re, glob
+done = False
+for f in glob.glob("system/memory/libmeminfo/*.cpp"):
+    s = open(f).read()
+    if "crosshatch-24 gpumem" in s:
+        done = True; continue
+    n = 0
+    def ins(m):
+        global n
+        n += 1
+        return m.group(0) + ('    if (access("/sys/fs/bpf/map_gpuMem_gpu_mem_total_map", F_OK) != 0) return false;'
+                             '  // crosshatch-24 gpumem\n')
+    s2 = re.sub(r"\nbool\s+(ReadProcessGpuUsageKb|ReadGpuTotalUsageKb|ReadPerProcessGpuMem)\s*\([^)]*\)\s*\{\n", ins, s)
+    if n:
+        if "#include <unistd.h>" not in s2:
+            s2 = re.sub(r"(#include [<\"][^\n]+\n)", r"\1#include <unistd.h>\n", s2, count=1)
+        open(f, "w").write(s2)
+        print("OK: %s – %d GPU-Speicher-Funktionen abgesichert" % (f, n)); done = True
+if not done:
+    print("::warning::libmeminfo: GPU-Funktionen nicht gefunden")
 PYEOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
