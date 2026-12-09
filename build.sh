@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v70 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v71 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1642,7 +1642,7 @@ if "linux/msm_audio_calibration.h" not in pick:
 dirs = set()
 for bp in glob.glob("hardware/qcom/audio/**/Android.bp", recursive=True):
     t = open(bp).read()
-    if re.search(r"^cc_", t, re.M):
+    if re.search(r"^\w+\s*\{", t, re.M):   # jedes Modul (auch soong_config-Modultypen wie im hal/)
         dirs.add(os.path.dirname(bp))
         if "include_build_directory: false" in t:
             print("WARNUNG: include_build_directory: false in " + bp)
@@ -1657,7 +1657,7 @@ for d in sorted(dirs):
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         open(dst, "w").write(txt); n += 1
-print("OK: %d Kernel-Header in %d Audio-Modulordner kopiert (%d verschiedene)" % (n, len(dirs), len(pick)))
+print("OK: %d Kernel-Header in %d Audio-Modulordner kopiert (%d verschiedene): %s" % (n, len(dirs), len(pick), " ".join(sorted(dirs))))
 EOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
