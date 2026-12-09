@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v69 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v70 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -535,7 +535,7 @@ echo "::endgroup::"
 PROG="$BUILD_DIR/.progress.log"
 LAST_ANA_F="$BUILD_DIR/.last_analysis_seconds"
 heartbeat() {
-  local t0 last_ana ph_total="" ph_t0 el line done_ total pct eta mem info
+  local t0 last_ana el line done_ total pct eta mem info rem drop; local -a hist=()
   t0=$(date +%s); ph_t0=$t0
   last_ana=$(cat "$LAST_ANA_F" 2>/dev/null || true)
   while sleep 60; do
@@ -550,10 +550,11 @@ heartbeat() {
       done_=$(echo "$line" | sed -E 's/^\[ *[0-9]+% ([0-9]+)\/([0-9]+)\].*/\1/')
       total=$(echo "$line" | sed -E 's/^\[ *[0-9]+% ([0-9]+)\/([0-9]+)\].*/\2/')
       pct=$(echo "$line" | sed -E 's/^\[ *([0-9]+)%.*/\1/')
-      if [ "$total" != "$ph_total" ]; then ph_total=$total; ph_t0=$(date +%s); fi
+      rem=$(( total - done_ )); hist+=("$rem"); [ ${#hist[@]} -gt 11 ] && hist=("${hist[@]:1}")
       eta="?"
-      if [ "${done_:-0}" -gt 50 ]; then
-        eta="$(( ( ($(date +%s) - ph_t0) * (total - done_) / done_ ) / 60 )) min"
+      if [ ${#hist[@]} -ge 3 ]; then
+        drop=$(( (hist[0] - rem) / (${#hist[@]} - 1) ))
+        [ "$drop" -gt 0 ] && eta="$(( rem / drop )) min"
       fi
       info="${pct}% (${done_}/${total}) | Rest ca. ${eta}"
     fi
@@ -1611,6 +1612,53 @@ service bootlog_stop /system/bin/sh -c "sleep 120; setprop ctl.stop bootlog"
 EOF
   echo "OK: Bootlogger stoppt 2 min nach dem Boot"
 fi
+
+# --- v70 Audio-Kernel-Header (msm_audio_calibration.h & Co.) ---
+# audio.primary.sdm845 & Effekte brauchen Qualcomm-uapi-Header, die nicht in bionic stecken.
+# Wir kopieren sie direkt in die Modulordner von hardware/qcom/audio (Soong gibt jedem Modul
+# seinen eigenen Ordner als -I mit) -> KEINE .bp-Änderung, also keine neue Soong-Analyse.
+python3 - << 'EOF' || echo "::warning::Audio-Kernel-Header-Kopie fehlgeschlagen"
+import os, re, glob, shutil
+os.chdir(os.environ["BUILD_DIR"])
+K = "kernel/google/msm-4.9"
+SRC = [("out/target/product/crosshatch/obj/KERNEL_OBJ/usr/include", False),
+       (K + "/techpack/audio/include/uapi", True),
+       (K + "/include/uapi", True),
+       ("device/google/crosshatch/sdm845/kernel-headers", False)]
+SRC = [(d, raw) for d, raw in SRC if os.path.isdir(d)]
+print("Header-Quellen: " + ", ".join(d for d, _ in SRC))
+BIONIC = ["bionic/libc/kernel/uapi", "bionic/libc/kernel/android/uapi"]
+pick = {}
+for d, raw in SRC:
+    for sub in ("linux", "sound", "media"):
+        for f in glob.glob(os.path.join(d, sub, "**/*.h"), recursive=True):
+            rel = os.path.relpath(f, d)
+            if rel in pick or any(os.path.exists(os.path.join(b, rel)) for b in BIONIC):
+                continue
+            pick[rel] = (f, raw)
+if "linux/msm_audio_calibration.h" not in pick:
+    print("::warning::linux/msm_audio_calibration.h nirgends gefunden! Suche:")
+    os.system("find kernel device hardware out/target/product/crosshatch/obj/KERNEL_OBJ -name msm_audio_calibration.h 2>/dev/null | head")
+dirs = set()
+for bp in glob.glob("hardware/qcom/audio/**/Android.bp", recursive=True):
+    t = open(bp).read()
+    if re.search(r"^cc_", t, re.M):
+        dirs.add(os.path.dirname(bp))
+        if "include_build_directory: false" in t:
+            print("WARNUNG: include_build_directory: false in " + bp)
+n = 0
+for d in sorted(dirs):
+    for rel, (f, raw) in pick.items():
+        dst = os.path.join(d, rel)
+        txt = open(f, errors="replace").read()
+        if raw:
+            txt = re.sub(r"\b__(user|force|iomem)\b", "", txt)
+        if os.path.exists(dst) and open(dst, errors="replace").read() == txt:
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        open(dst, "w").write(txt); n += 1
+print("OK: %d Kernel-Header in %d Audio-Modulordner kopiert (%d verschiedene)" % (n, len(dirs), len(pick)))
+EOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
