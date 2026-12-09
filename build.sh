@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v73 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v74 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1680,40 +1680,46 @@ if os.path.exists(h):
         os.system("grep -n use_case_table " + h)
 EOF
 
-# --- v73 WLAN-Hänger: WifiHalAidlImpl wartet ewig auf den (nicht vorhandenen) Hersteller-WLAN-HAL ---
-# ANR-Analyse: WifiHandlerThread hängt in ServiceManager.waitForDeclaredService(IWifi/default)
-# -> alles was WLAN fragt (Einstellungen, Statusleiste) blockiert. Ersatz: max. 3 s nachschauen,
-# sonst ohne Hersteller-HAL weiter (Legacy-Weg über wificond/wpa_supplicant). Nur Java -> keine Soong-Analyse.
+# --- v73/v74 WLAN-Hänger: WifiHalAidlImpl wartet ewig auf den (nicht vorhandenen) Hersteller-WLAN-HAL ---
+# ANR-Analyse: WifiHandlerThread hängt in ServiceManager.waitForDeclaredService(IWifi/default).
+# v74: checkService ist für das Modul gesperrt -> den Originalaufruf in einem Hilfs-Thread laufen lassen
+# und max. 3 s warten; sonst ohne Hersteller-HAL weiter. Nur Java -> keine Soong-Analyse.
 python3 - << 'EOF' || echo "::warning::WifiHalAidlImpl-Patch fehlgeschlagen"
 import os, re, glob
 os.chdir(os.environ["BUILD_DIR"])
-hits = glob.glob("packages/modules/Wifi/**/WifiHalAidlImpl.java", recursive=True)
-hits = [h for h in hits if "/tests/" not in h]
+HELPER = """
+    // crosshatch-24 v2: kein ewiges Warten auf einen Hersteller-WLAN-HAL, den es nicht gibt
+    private static android.os.IBinder crosshatchWaitWifi(final String name) {
+        final java.util.concurrent.atomic.AtomicReference<android.os.IBinder> ref =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread t = new Thread(() -> {
+            try { ref.set(android.os.ServiceManager.waitForDeclaredService(name)); } catch (Throwable e) { }
+        }, "crosshatch-wifihal-wait");
+        t.setDaemon(true);
+        t.start();
+        try { t.join(3000); } catch (InterruptedException e) { }
+        android.os.IBinder b = ref.get();
+        if (b == null) android.util.Log.w("WifiHalAidlImpl", "crosshatch-24: " + name + " nicht da -> ohne Vendor-HAL weiter");
+        return b;
+    }
+"""
+hits = [h for h in glob.glob("packages/modules/Wifi/**/WifiHalAidlImpl.java", recursive=True) if "/tests/" not in h]
 if not hits:
     print("::warning::WifiHalAidlImpl.java nicht gefunden")
 for f in hits:
     t = open(f).read()
-    if "crosshatchWaitWifi" in t:
-        print("HINWEIS: " + f + " schon gepatcht"); continue
-    t2, n = re.subn(r"ServiceManager\.waitForDeclaredService\(", "crosshatchWaitWifi(", t)
-    if n == 0:
-        print("::warning::waitForDeclaredService nicht gefunden in " + f); continue
-    helper = """
-    // crosshatch-24: kein ewiges Warten auf einen Hersteller-WLAN-HAL, den es nicht gibt
-    private static android.os.IBinder crosshatchWaitWifi(String name) {
-        for (int i = 0; i < 30; i++) {
-            android.os.IBinder b = android.os.ServiceManager.checkService(name);
-            if (b != null) return b;
-            try { Thread.sleep(100); } catch (InterruptedException e) { return null; }
-        }
-        android.util.Log.w("WifiHalAidlImpl", "crosshatch-24: " + name + " nicht da -> ohne Vendor-HAL weiter");
-        return null;
-    }
-"""
-    k = t2.rstrip().rfind("}")
-    t2 = t2[:k] + helper + t2[k:]
-    open(f, "w").write(t2)
-    print("OK: %s – %d x waitForDeclaredService ersetzt (max. 3 s)" % (f, n))
+    if "crosshatch-24 v2" in t:
+        print("HINWEIS: " + f + " schon gepatcht (v2)"); continue
+    # alte v1-Hilfsfunktion (checkService) entfernen
+    t = re.sub(r"\n    // crosshatch-24: kein ewiges Warten.*?\n        return null;\n    }\n", "\n", t, flags=re.S)
+    if "crosshatchWaitWifi(" not in t:
+        t, n = re.subn(r"ServiceManager\.waitForDeclaredService\(", "crosshatchWaitWifi(", t)
+        if n == 0:
+            print("::warning::waitForDeclaredService nicht gefunden in " + f); continue
+    k = t.rstrip().rfind("}")
+    t = t[:k] + HELPER + t[k:]
+    open(f, "w").write(t)
+    print("OK: %s – Hersteller-WLAN-HAL wird max. 3 s abgewartet (v2)" % f)
 EOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
