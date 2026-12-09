@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v71 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v72 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1658,6 +1658,26 @@ for d in sorted(dirs):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         open(dst, "w").write(txt); n += 1
 print("OK: %d Kernel-Header in %d Audio-Modulordner kopiert (%d verschiedene): %s" % (n, len(dirs), len(pick), " ".join(sorted(dirs))))
+EOF
+
+# --- v72 Audio-HAL Linkfehler "duplicate symbol: use_case_table" ---
+# audio_hw.h definiert das Array statt es nur zu deklarieren (früher half -fcommon). Clang heute: -fno-common
+# -> im Header "extern" davor. Nur Header-Änderung, keine Soong-Analyse.
+python3 - << 'EOF' || echo "::warning::use_case_table-Patch fehlgeschlagen"
+import os, re
+os.chdir(os.environ["BUILD_DIR"])
+h = "hardware/qcom/audio/hal/audio_hw.h"
+if os.path.exists(h):
+    t = open(h).read()
+    t2 = re.sub(r"^(?!\s*extern)([ \t]*)((?:const[ \t]+)?char[ \t]*\*[ \t]*(?:const[ \t]+)?use_case_table[ \t]*\[[^\]\n]*\][ \t]*;)",
+                r"\1extern \2", t, flags=re.M)
+    if t2 != t:
+        open(h, "w").write(t2); print("OK: use_case_table in audio_hw.h auf extern umgestellt")
+    elif re.search(r"extern[^\n]*use_case_table", t):
+        print("HINWEIS: use_case_table schon extern")
+    else:
+        print("::warning::use_case_table-Zeile in audio_hw.h nicht erkannt:")
+        os.system("grep -n use_case_table " + h)
 EOF
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
