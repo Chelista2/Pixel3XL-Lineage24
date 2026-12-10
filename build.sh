@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v76 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v77 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1774,6 +1774,72 @@ on post-fs-data
 EOF
   echo "OK: HWUI-Renderer per init.rc auf skiavk (Vulkan)"
 fi
+
+# --- v77 Kamera: der CamX-HAL (Android-12-Blob) wurde gegen tinyxml2 <= 10.0 gebaut, wo
+#     sizeof(XMLDocument) = 776 Byte ist. Android 17 liefert tinyxml2 11 mit 880 Byte. Der HAL legt
+#     das XMLDocument auf den Stack (ReadSensorCalibration), der neue Konstruktor schreibt 104 Byte
+#     zu weit und nullt die gesicherten Register x20..x25 -> GetStaticCaps bekommt einen NULL-
+#     TuningDataManager -> SIGSEGV in GetChromatix(). Lösung: eigene libtinyxml9.so (tinyxml2 10.0.0,
+#     gleiches Layout wie früher) und in den Vendor-Blobs "libtinyxml2.so" -> "libtinyxml9.so"
+#     (gleich lang, daher einfacher Byte-Tausch im ELF).
+TX9=vendor/crosshatch-compat/libtinyxml9
+if [ ! -f "$TX9/tinyxml2.cpp" ] || [ ! -f "$TX9/tinyxml2.h" ]; then
+  mkdir -p "$TX9"
+  TXTMP=$(mktemp -d)
+  git clone -q --depth 1 --branch 10.0.0 https://github.com/leethomason/tinyxml2.git "$TXTMP/src"
+  cp "$TXTMP/src/tinyxml2.cpp" "$TXTMP/src/tinyxml2.h" "$TXTMP/src/LICENSE.txt" "$TX9/"
+fi
+( cd "$TX9" && sha256sum -c << 'EOF'
+d5a7fd2ad255d716c4d2a64d5686f90c7e27a8285c49c59a5d105cb400bdf703  tinyxml2.cpp
+02f2389feb67fbb3efe42aaa6942034bc7d54695f357c5aac3cbd2f78a06ca4a  tinyxml2.h
+EOF
+) || { echo "::error::tinyxml2 10.0.0 Prüfsumme falsch"; exit 1; }
+if [ ! -f "$TX9/Android.bp" ]; then
+  cat > "$TX9/Android.bp" << 'EOF'
+// crosshatch-24 tinyxml9: tinyxml2 10.0.0 mit dem alten ABI (XMLDocument = 776 Byte) für die Vendor-Blobs
+cc_library_shared {
+    name: "libtinyxml9",
+    vendor: true,
+    srcs: ["tinyxml2.cpp"],
+    export_include_dirs: ["."],
+    cflags: ["-w", "-fvisibility=default"],
+}
+EOF
+fi
+python3 - << 'EOF'
+import glob, os, re
+OLD, NEW = b"libtinyxml2.so\0", b"libtinyxml9.so\0"
+patched, already = [], []
+for root in glob.glob("vendor/google/*"):
+    for dp, dn, fn in os.walk(root):
+        if "/.git" in dp: continue
+        for f in fn:
+            p = os.path.join(dp, f)
+            if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) < 64: continue
+            # nur Vendor-Partition (System-Blobs können keine Vendor-Bibliothek laden)
+            if not re.search(r"/vendor/(lib|lib64|bin)/", "/" + p): continue
+            with open(p, "rb") as fh: d = fh.read()
+            if d[:4] != b"\x7fELF": continue
+            if NEW in d: already.append(p); continue
+            if OLD in d:
+                open(p, "wb").write(d.replace(OLD, NEW)); patched.append(p)
+for p in patched: print("  tinyxml9 <- " + p)
+print("OK: %d Vendor-Blobs auf libtinyxml9 umgestellt, %d waren schon umgestellt" % (len(patched), len(already)))
+if not patched and not already:
+    print("::warning::kein Vendor-Blob mit libtinyxml2.so gefunden – Kamera-Fix greift nicht")
+n = 0
+for bp in glob.glob("vendor/google/*/**/Android.bp", recursive=True):
+    t = open(bp).read()
+    if '"libtinyxml2"' in t:
+        open(bp, "w").write(t.replace('"libtinyxml2"', '"libtinyxml9"')); n += 1
+        print("  shared_libs libtinyxml2 -> libtinyxml9 in " + bp)
+mk = "device/google/crosshatch/device-common.mk"
+s = open(mk).read()
+if "crosshatch-24 tinyxml9" not in s:
+    s += "\n# crosshatch-24 tinyxml9: altes tinyxml2-ABI für Kamera-Blobs\nPRODUCT_PACKAGES += libtinyxml9\n"
+    open(mk, "w").write(s); print("OK: libtinyxml9 in " + mk)
+EOF
+grep -rl "camera.sdm845" vendor/google/crosshatch --include="*.mk" --include="Android.bp" 2>/dev/null | head -3 || true
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
