@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v74 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v76 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1574,8 +1574,7 @@ python3 - << 'PYEOF'
 mk = "device/google/crosshatch/device-common.mk"
 s = open(mk).read()
 if "crosshatch-24 perf" not in s:
-    s += ("\n# crosshatch-24 perf\nPRODUCT_VENDOR_PROPERTIES += \\\n    ro.logd.auditd=false \\\n"
-          "    debug.hwui.renderer=skiagl\n")
+    s += ("\n# crosshatch-24 perf\nPRODUCT_VENDOR_PROPERTIES += \\\n    ro.logd.auditd=false\n")
     open(mk, "w").write(s); print("OK: Performance-Props in " + mk)
 PYEOF
 if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 camwatch" "$HWRC2"; then
@@ -1721,6 +1720,60 @@ for f in hits:
     open(f, "w").write(t)
     print("OK: %s – Hersteller-WLAN-HAL wird max. 3 s abgewartet (v2)" % f)
 EOF
+
+# --- v75 WLAN: Hersteller-WLAN-HAL gilt als "vorhanden", obwohl er nicht startet ---
+# wifi75: "numSetupClientInterfaceFailureDueToHal=14", CMD_STA_START_FAILURE, IWifi ist in VINTF deklariert
+# (Lazy-Start scheitert). Solange isDeclared()==true, versucht Android das Interface über den HAL anzulegen.
+# Fix: "deklariert" nur, wenn der Dienst auch wirklich innerhalb von 3 s erreichbar ist -> sonst Legacy-Weg
+# (wlan0 über wificond + wpa_supplicant). Nur Java -> keine Soong-Analyse.
+python3 - << 'EOF' || echo "::warning::WifiHalAidlImpl-isDeclared-Patch fehlgeschlagen"
+import os, re, glob
+os.chdir(os.environ["BUILD_DIR"])
+HELPER = """
+    // crosshatch-24 v3: nur "deklariert", wenn der Hersteller-HAL auch wirklich läuft
+    private static volatile Boolean sCrosshatchDeclared = null;
+    private static boolean crosshatchIsDeclared(String name) {
+        Boolean d = sCrosshatchDeclared;
+        if (d == null) {
+            d = android.os.ServiceManager.isDeclared(name) && crosshatchWaitWifi(name) != null;
+            sCrosshatchDeclared = d;
+            android.util.Log.w("WifiHalAidlImpl", "crosshatch-24: Vendor-WLAN-HAL nutzbar = " + d);
+        }
+        return d;
+    }
+"""
+hits = [h for h in glob.glob("packages/modules/Wifi/**/WifiHalAidlImpl.java", recursive=True) if "/tests/" not in h]
+for f in hits:
+    t = open(f).read()
+    if "crosshatch-24 v3" in t:
+        print("HINWEIS: " + f + " schon gepatcht (v3)"); continue
+    if "crosshatchWaitWifi" not in t:
+        print("::warning::v2-Patch fehlt in " + f + " – v3 übersprungen"); continue
+    t2, n = re.subn(r"(?<![\w.])ServiceManager\.isDeclared\(", "crosshatchIsDeclared(", t)
+    t2, n2 = re.subn(r"android\.os\.ServiceManager\.isDeclared\((?!name\))", "crosshatchIsDeclared(", t2)
+    if n + n2 == 0:
+        print("::warning::isDeclared nicht gefunden in " + f + " – Stellen zur Diagnose:")
+        os.system("grep -nE 'isSupported|serviceDeclared|isDeclared|isServiceDeclared' " + f)
+        continue
+    k = t2.rstrip().rfind("}")
+    t2 = t2[:k] + HELPER + t2[k:]
+    open(f, "w").write(t2)
+    print("OK: %s – %d x isDeclared -> nur wenn HAL wirklich läuft (v3)" % (f, n + n2))
+EOF
+
+# --- v76 HWUI wieder Vulkan: skiagl (v68) macht das Notification-Shade-Fenster unsichtbar
+#     (Leiste verschwindet beim Runterwischen, Sperrbildschirm tot, Gesten hängen). Am Gerät mit
+#     "setprop debug.hwui.renderer skiavk" bestätigt. In bestehenden Bäumen steht skiagl schon in der .mk ->
+#     per init.rc VOR dem Zygote-Start überschreiben (keine Produkt-Variable -> keine Soong-Analyse).
+if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 hwuivk" "$HWRC2"; then
+  cat >> "$HWRC2" << 'EOF'
+
+# crosshatch-24 hwuivk: skiagl macht die Statusleiste/Sperrbildschirm unsichtbar -> Vulkan
+on post-fs-data
+    setprop debug.hwui.renderer skiavk
+EOF
+  echo "OK: HWUI-Renderer per init.rc auf skiavk (Vulkan)"
+fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
