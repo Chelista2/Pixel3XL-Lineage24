@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v77 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v78 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1794,7 +1794,8 @@ d5a7fd2ad255d716c4d2a64d5686f90c7e27a8285c49c59a5d105cb400bdf703  tinyxml2.cpp
 02f2389feb67fbb3efe42aaa6942034bc7d54695f357c5aac3cbd2f78a06ca4a  tinyxml2.h
 EOF
 ) || { echo "::error::tinyxml2 10.0.0 Prüfsumme falsch"; exit 1; }
-if [ ! -f "$TX9/Android.bp" ]; then
+# v78: Soong verbietet "-w" -> dieselben cflags wie AOSPs external/tinyxml2 (dort lief 10.0.0 genau so)
+if [ ! -f "$TX9/Android.bp" ] || grep -q '"-w"' "$TX9/Android.bp"; then
   cat > "$TX9/Android.bp" << 'EOF'
 // crosshatch-24 tinyxml9: tinyxml2 10.0.0 mit dem alten ABI (XMLDocument = 776 Byte) für die Vendor-Blobs
 cc_library_shared {
@@ -1802,7 +1803,7 @@ cc_library_shared {
     vendor: true,
     srcs: ["tinyxml2.cpp"],
     export_include_dirs: ["."],
-    cflags: ["-w", "-fvisibility=default"],
+    cflags: ["-Wall", "-Werror", "-Wno-implicit-fallthrough"],
 }
 EOF
 fi
