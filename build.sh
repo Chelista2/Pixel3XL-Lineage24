@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build.sh v78 – wird von .github/workflows/build.yml aufgerufen.
+# build.sh v79 – wird von .github/workflows/build.yml aufgerufen.
 # Erwartet: GITHUB_WORKSPACE, FORCE_CLEAN (true/false), ALLE_FEHLER (true/false)
 set -eo pipefail
 : "${FORCE_CLEAN:=false}" "${ALLE_FEHLER:=false}"
@@ -1841,6 +1841,82 @@ if "crosshatch-24 tinyxml9" not in s:
     open(mk, "w").write(s); print("OK: libtinyxml9 in " + mk)
 EOF
 grep -rl "camera.sdm845" vendor/google/crosshatch --include="*.mk" --include="Android.bp" 2>/dev/null | head -3 || true
+
+# --- v79 Osaifu-Keitai (FeliCa, nur fürs japanische Modell) aus PRODUCT_PACKAGES werfen
+python3 - << 'EOF'
+import glob, re
+files = glob.glob("vendor/google/crosshatch/**/*.mk", recursive=True) + glob.glob("device/google/crosshatch/**/*.mk", recursive=True)
+total = 0
+for f in files:
+    lines = open(f).read().split("\n"); out = []; n = 0
+    for ln in lines:
+        s = ln.strip()
+        tok = s[:-1].strip() if s.endswith("\\") else s
+        if re.fullmatch(r"[\w.\-]*[Ff]e[Ll]i[Cc]a[\w.\-]*", tok or "x") and " " not in tok:
+            n += 1
+            if not s.endswith("\\") and out and out[-1].rstrip().endswith("\\"):
+                out[-1] = out[-1].rstrip()[:-1].rstrip()   # war letzter Eintrag der Liste
+            continue
+        out.append(ln)
+    if n:
+        open(f, "w").write("\n".join(out)); total += n
+        print("  FeliCa: %d Einträge raus aus %s" % (n, f))
+print("OK: Osaifu-Keitai/FeliCa – %d Pakete entfernt" % total if total else "HINWEIS: keine FeliCa-Pakete (mehr) in den .mk-Dateien")
+EOF
+
+# --- v79 HWUI geteilt: Systemoberfläche (Statusleiste, Sperrbildschirm, Launcher) bleibt auf Vulkan
+#     (unter OpenGL wird das Benachrichtigungsfenster samt Unschärfe unsichtbar), alle anderen Apps
+#     nehmen OpenGL – das läuft auf dem Adreno 630 flüssiger. Gesteuert über debug.hwui.crosshatch_apps.
+#     Erkennt der Patch die Stelle nicht, bleibt alles wie in v76 (alles Vulkan) – kein Risiko.
+python3 - << 'EOF'
+import re
+f = "frameworks/base/libs/hwui/Properties.cpp"
+try:
+    t = open(f).read()
+except Exception as e:
+    print("::warning::" + f + " nicht lesbar: " + str(e)); raise SystemExit(0)
+if "crosshatch-24 hwuisplit" in t:
+    print("HINWEIS: HWUI-Aufteilung schon drin"); raise SystemExit(0)
+m = re.search(r"property_get\(\s*PROPERTY_RENDERER\s*,\s*(\w+)\s*,[^;]*\);", t)
+if not m:
+    print("::warning::property_get(PROPERTY_RENDERER, ...) nicht gefunden – HWUI-Aufteilung übersprungen")
+    for i, l in enumerate(t.split("\n")):
+        if "PROPERTY_RENDERER" in l or "skiavk" in l: print("   %d: %s" % (i + 1, l))
+    raise SystemExit(0)
+var = m.group(1)
+block = '''
+    { // crosshatch-24 hwuisplit: nur die Systemoberfläche auf Vulkan, Apps auf dem Wert von debug.hwui.crosshatch_apps
+        char chApps[PROPERTY_VALUE_MAX];
+        property_get("debug.hwui.crosshatch_apps", chApps, "");
+        if (chApps[0] != '\\\\0') {
+            char chCmd[128] = {0};
+            FILE* chF = fopen("/proc/self/cmdline", "re");
+            if (chF) { size_t chN = fread(chCmd, 1, sizeof(chCmd) - 1, chF); (void)chN; fclose(chF); }
+            static const char* const kChVk[] = {"com.android.systemui", "com.android.launcher3",
+                "com.google.android.apps.nexuslauncher", "system_server", nullptr};
+            bool chKeep = chCmd[0] == '\\\\0';
+            for (int i = 0; kChVk[i] && !chKeep; i++) chKeep = !strcmp(chCmd, kChVk[i]);
+            if (!chKeep) strlcpy(%s, chApps, sizeof(%s));
+        }
+    }''' % (var, var)
+block = block.replace("\\\\0", "\\0")
+t = t[:m.end()] + block + t[m.end():]
+if "#include <stdio.h>" not in t and "#include <cstdio>" not in t:
+    t = t.replace("#include", "#include <stdio.h>\n#include", 1)
+if "#include <string.h>" not in t and "#include <cstring>" not in t:
+    t = t.replace("#include", "#include <string.h>\n#include", 1)
+open(f, "w").write(t)
+print("OK: HWUI-Aufteilung (Variable %s) in %s" % (var, f))
+EOF
+if [ -n "$HWRC2" ] && [ -f "$HWRC2" ] && ! grep -q "crosshatch-24 hwuisplit" "$HWRC2"; then
+  cat >> "$HWRC2" << 'EOF'
+
+# crosshatch-24 hwuisplit: Apps auf OpenGL (flüssiger), Systemoberfläche bleibt Vulkan (Unschärfe)
+on post-fs-data
+    setprop debug.hwui.crosshatch_apps skiagl
+EOF
+  echo "OK: debug.hwui.crosshatch_apps=skiagl per init.rc"
+fi
 
 # --- Bringup-Bootlogger (v45): in die schon vorhandene Hardware-init.rc eingehängt,
 #     damit sich KEINE Produkt-Variablen ändern -> keine neue Soong-Analyse.
